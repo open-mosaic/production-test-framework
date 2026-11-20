@@ -68,10 +68,10 @@ DEFAULT_BENCHMARK_OPTIONS: Mapping[str, Any] = {
     "result_filename": "inferencex-result.json",
 }
 
-# Where the image keeps the ``infx`` package. Upstream moved it from the repo root into
-# ``inferencex-e2e/`` (InferenceX #3525); listing both lets an image built either side of that
-# move import it.
-DEFAULT_PYTHON_PATH = "/workspace/InferenceX/inferencex-e2e:/workspace/InferenceX"
+# Where the image keeps the ``infx`` package: ``/opt/inferencex`` in the InferenceX benchmark
+# client image; in an image that clones InferenceX, ``inferencex-e2e/`` of the clone, or the clone
+# root before upstream moved it (InferenceX #3525). Listing all three lets any of them import it.
+DEFAULT_PYTHON_PATH = "/opt/inferencex:/workspace/InferenceX/inferencex-e2e:/workspace/InferenceX"
 
 
 class InferencexMode(StrEnum):
@@ -291,6 +291,9 @@ class InferencexWorkload(DockerContainerMixin, CommandWorkload):
     since the ``utils/bench_serving/benchmark_serving.py`` script was removed (InferenceX #3494).
     ``python_path`` is exported as ``PYTHONPATH`` so the image's ``infx`` package is importable;
     pass ``None`` to leave it unset, or set ``PYTHONPATH`` in ``env`` to override it.
+
+    The run always clears the image's entrypoint, so an image that needs its entrypoint for setup
+    does not work here.
     """
 
     workload_name = "Inferencex"
@@ -360,7 +363,8 @@ class InferencexWorkload(DockerContainerMixin, CommandWorkload):
         if path is not None:
             script = f"{shlex.join(inner)} && echo {shlex.quote(JSON_RESULT_INDICATOR)} && cat {shlex.quote(path)}"
             inner = ["sh", "-c", script]
-        return [*self.docker_run_argv("--network", "host"), *inner]
+        # An empty --entrypoint clears one the image sets, so the command runs as written.
+        return [*self.docker_run_argv("--network", "host", "--entrypoint", ""), *inner]
 
     def parse_output(self, result: CommandResult) -> InferencexBenchmarkResult:
         return parse_benchmark_result_json(result.stdout)

@@ -412,12 +412,14 @@ def expected_inferencex_command(name: str) -> list[str]:
         "-t",
         "--network",
         "host",
+        "--entrypoint",
+        "",
         "--name",
         name,
         "--label",
         f"{CONTAINER_LABEL}={name}",
         "-e",
-        "PYTHONPATH=/workspace/InferenceX/inferencex-e2e:/workspace/InferenceX",
+        "PYTHONPATH=/opt/inferencex:/workspace/InferenceX/inferencex-e2e:/workspace/InferenceX",
         "openmosaic/inferencex:latest",
         "sh",
         "-c",
@@ -431,6 +433,13 @@ def expected_inferencex_command(name: str) -> list[str]:
 
 class TestInferencexCommand:
     """Tests for the InferenceX argv construction."""
+
+    def test_entrypoint_is_cleared_ahead_of_the_image(self):
+        # Otherwise an image with an entrypoint would get `sh -c ...` as its arguments.
+        cmd = InferencexWorkload().build_command()
+        entrypoint = cmd.index("--entrypoint")
+        assert cmd[entrypoint + 1] == ""
+        assert entrypoint < cmd.index("openmosaic/inferencex:latest")
 
     def test_default_command_matches_expected_argv(self):
         workload = InferencexWorkload(docker_exec_timeout=1200)
