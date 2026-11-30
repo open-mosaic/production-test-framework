@@ -283,21 +283,21 @@ class TestInferencexWorkload:
         assert issubclass(InferencexWorkload, Workload)
 
     def test_can_instantiate(self):
-        w = InferencexWorkload()
+        w = InferencexWorkload(image_name=INFERENCEX_IMAGE)
         assert isinstance(w, Workload)
 
     def test_initial_status_is_stopped(self):
-        w = InferencexWorkload()
+        w = InferencexWorkload(image_name=INFERENCEX_IMAGE)
         assert w.status == WorkloadStatus.STOPPED
 
     def test_start_transitions_to_running(self, mock_inferencex_run):
-        w = InferencexWorkload()
+        w = InferencexWorkload(image_name=INFERENCEX_IMAGE)
         w.start()
         assert w.status in (WorkloadStatus.RUNNING, WorkloadStatus.COMPLETED)
         w.shutdown_executor(wait=True, cancel_futures=True)
 
     def test_stop_returns_to_stopped(self, mock_inferencex_run):
-        w = InferencexWorkload()
+        w = InferencexWorkload(image_name=INFERENCEX_IMAGE)
         w.start()
         w.stop()
         assert w.status == WorkloadStatus.STOPPED
@@ -306,7 +306,7 @@ class TestInferencexWorkload:
         w.shutdown_executor(wait=True)
 
     def test_get_result_after_completion(self, mock_inferencex_run):
-        w = InferencexWorkload()
+        w = InferencexWorkload(image_name=INFERENCEX_IMAGE)
         w.start()
         fut = w._completion_fut
         assert fut is not None
@@ -321,12 +321,13 @@ class TestInferencexWorkload:
 
     def test_docker_exec_argv_includes_container_host_port(self, mock_inferencex_run):
         w = InferencexWorkload(
+            image_name=INFERENCEX_IMAGE,
             container_name="mycontainer",
             benchmark_options={"host": "vllm.svc", "port": 9090},
         )
         w.start()
         w._completion_fut.result(timeout=10.0)
-        cmd = mock_inferencex_run.call_args[0][0]
+        cmd = run_argv(mock_inferencex_run.call_args[0][0])
         assert cmd[:2] == ["docker", "run"]
         inner = benchmark_argv(cmd)
         assert inner[inner.index("--host") + 1] == "vllm.svc"
@@ -343,7 +344,7 @@ class TestInferencexWorkload:
             return CommandResult(returncode=0, stdout="done", stderr="")
 
         mock_inferencex_run.side_effect = run_until_cancel
-        w = InferencexWorkload()
+        w = InferencexWorkload(image_name=INFERENCEX_IMAGE)
         w.start()
         time.sleep(0.05)
         w.stop()
@@ -370,7 +371,7 @@ class TestInferencexWorkload:
             return CommandResult(returncode=0, stdout=BENCHMARK_SERVING_OUTPUT, stderr="")
 
         mock_inferencex_run.side_effect = slow_run
-        w = InferencexWorkload()
+        w = InferencexWorkload(image_name=INFERENCEX_IMAGE)
         w.start()
         assert w.status == WorkloadStatus.RUNNING
         with pytest.raises(
@@ -383,74 +384,117 @@ class TestInferencexWorkload:
         w.shutdown_executor(wait=True)
 
 
-def benchmark_argv(cmd: list[str]) -> list[str]:
-    """
-    The benchmark's own argv, unwrapped from the ``sh -c`` script the workload builds.
+INFERENCEX_IMAGE = "ghcr.io/thurttdd/inferencex-bench:0.1.0-rc.1"
 
-    The flags are no longer separate argv elements -- they live inside a shell script so the
-    JSON result can be catted onto stdout -- so a test that wants to reason about them has to
-    unwrap it. Splits at the ``&&`` that separates the benchmark from the result-echoing tail.
+
+def run_argv(cmd: list[str]) -> list[str]:
     """
-    return shlex.split(cmd[-1].split("&&")[0])
+    The ``docker run`` argv of a command, unwrapped from the host ``sh -c`` script.
+
+    With a result to read, the run is wrapped in a script that copies the result out of the
+    container. This splits at the ``&&`` that separates the run from the result-copying tail.
+    """
+    return shlex.split(cmd[-1].split("&&")[0]) if cmd[0] == "sh" else cmd
+
+
+def benchmark_argv(cmd: list[str]) -> list[str]:
+    """The benchmark's own argv: what follows the image's ``serving`` command."""
+    argv = run_argv(cmd)
+    return argv[argv.index("serving") + 1 :]
 
 
 def expected_inferencex_command(name: str) -> list[str]:
     """The full argv a default InferencexWorkload emits, for the container called *name*.
 
-    Frozen on purpose: consumers construct this workload with nothing but a timeout, so drift
-    here changes what they run. The container name and its label are the only parts that vary
-    between instances -- they are generated per run so a container left behind by an earlier
-    run cannot block the next one, and so cleanup has something to remove.
+    Frozen on purpose: consumers construct this workload with only an image and a timeout, so
+    drift here changes what they run. The container name and its label are the only parts that
+    vary between instances -- they are generated per run so a container left behind by an
+    earlier run cannot block the next one, and so cleanup has something to remove.
 
-    The benchmark itself is wrapped in `sh -c` so the JSON written by --save-result can be
-    echoed onto stdout: that is the only channel out of a --rm container.
+    The image runs with its own entrypoint, so the JSON written by --save-result is copied out
+    of the stopped container by the host with `docker cp`; that is why the run has no --rm.
     """
-    return [
+    run = [
         "docker",
         "run",
-        "--rm",
         "-t",
         "--network",
         "host",
-        "--entrypoint",
-        "",
         "--name",
         name,
         "--label",
         f"{CONTAINER_LABEL}={name}",
-        "-e",
-        "PYTHONPATH=/opt/inferencex:/workspace/InferenceX/inferencex-e2e:/workspace/InferenceX",
-        "openmosaic/inferencex:latest",
+        INFERENCEX_IMAGE,
+        "serving",
+        "--host",
+        "localhost",
+        "--port",
+        "8080",
+        "--model",
+        "Qwen/Qwen3-8B",
+        "--backend",
+        "vllm",
+        "--dataset-name",
+        "random",
+        "--save-result",
+        "--result-dir",
+        ".",
+        "--result-filename",
+        "inferencex-result.json",
+    ]
+    return [
         "sh",
         "-c",
-        "python3 -m infx.bench_serving.benchmark_serving "
-        "--host localhost --port 8080 --model Qwen/Qwen3-8B --backend vllm "
-        "--dataset-name random --save-result --result-dir . "
-        "--result-filename inferencex-result.json "
-        f"&& echo {JSON_RESULT_INDICATOR} && cat ./inferencex-result.json",
+        f"{shlex.join(run)} && echo {JSON_RESULT_INDICATOR} "
+        f"&& docker cp {name}:/results/inferencex-result.json - | tar -xOf -",
     ]
 
 
 class TestInferencexCommand:
     """Tests for the InferenceX argv construction."""
 
-    def test_entrypoint_is_cleared_ahead_of_the_image(self):
-        # Otherwise an image with an entrypoint would get `sh -c ...` as its arguments.
-        cmd = InferencexWorkload().build_command()
-        entrypoint = cmd.index("--entrypoint")
-        assert cmd[entrypoint + 1] == ""
-        assert entrypoint < cmd.index("openmosaic/inferencex:latest")
+    def test_image_runs_with_its_own_entrypoint(self):
+        # No --entrypoint and no PYTHONPATH override: the image's entrypoint gets `serving`.
+        run = run_argv(InferencexWorkload(image_name=INFERENCEX_IMAGE).build_command())
+        assert "--entrypoint" not in run
+        assert not any(arg.startswith("PYTHONPATH=") for arg in run)
+        assert run[run.index(INFERENCEX_IMAGE) + 1] == "serving"
+
+    def test_container_is_kept_so_the_result_can_be_copied_out(self):
+        run = run_argv(InferencexWorkload(image_name=INFERENCEX_IMAGE).build_command())
+        assert "--rm" not in run
+
+    def test_image_name_is_required(self):
+        with pytest.raises(TypeError):
+            InferencexWorkload()  # type: ignore[call-arg]
+        with pytest.raises(ValueError, match="image_name"):
+            InferencexWorkload(image_name="")
+
+    def test_absolute_result_dir_is_copied_from_as_written(self):
+        cmd = InferencexWorkload(
+            image_name=INFERENCEX_IMAGE,
+            container_name="c",
+            benchmark_options={"result_dir": "/tmp/out", "result_filename": "r.json"},
+        ).build_command()
+        assert "docker cp c:/tmp/out/r.json - | tar -xOf -" in cmd[-1]
+
+    def test_without_save_result_the_run_is_not_wrapped(self):
+        cmd = InferencexWorkload(image_name=INFERENCEX_IMAGE, benchmark_options={"save_result": False}).build_command()
+        assert cmd[:2] == ["docker", "run"]
+        assert "docker cp" not in " ".join(cmd)
 
     def test_default_command_matches_expected_argv(self):
-        workload = InferencexWorkload(docker_exec_timeout=1200)
+        workload = InferencexWorkload(image_name=INFERENCEX_IMAGE, docker_exec_timeout=1200)
         assert workload.build_command() == expected_inferencex_command(workload.container_name)
 
     def test_empty_options_emit_no_extra_flags(self):
-        workload = InferencexWorkload(benchmark_options={})
+        workload = InferencexWorkload(image_name=INFERENCEX_IMAGE, benchmark_options={})
         assert workload.build_command() == expected_inferencex_command(workload.container_name)
 
     def test_options_layer_over_the_defaults(self):
-        cmd = benchmark_argv(InferencexWorkload(benchmark_options={"model": "other/model"}).build_command())
+        cmd = benchmark_argv(
+            InferencexWorkload(image_name=INFERENCEX_IMAGE, benchmark_options={"model": "other/model"}).build_command()
+        )
         assert cmd[cmd.index("--model") + 1] == "other/model"
         assert cmd.count("--model") == 1
         # Untouched defaults survive.
@@ -460,7 +504,8 @@ class TestInferencexCommand:
         # This is how a disagg target replaces host/port with a single frontend URL.
         cmd = benchmark_argv(
             InferencexWorkload(
-                benchmark_options={"base_url": "http://frontend.svc:8000", "host": None, "port": None}
+                image_name=INFERENCEX_IMAGE,
+                benchmark_options={"base_url": "http://frontend.svc:8000", "host": None, "port": None},
             ).build_command()
         )
         assert cmd[cmd.index("--base-url") + 1] == "http://frontend.svc:8000"
@@ -468,7 +513,7 @@ class TestInferencexCommand:
         assert "--port" not in cmd
 
     def test_benchmark_options_property_reports_effective_options(self):
-        w = InferencexWorkload(benchmark_options={"num_prompts": 64})
+        w = InferencexWorkload(image_name=INFERENCEX_IMAGE, benchmark_options={"num_prompts": 64})
         assert w.benchmark_options["num_prompts"] == 64
         assert w.benchmark_options["model"] == "Qwen/Qwen3-8B"
         # A copy, so mutating it cannot change what the workload will run.
@@ -477,35 +522,40 @@ class TestInferencexCommand:
 
     def test_defaults_constant_is_not_mutated_by_construction(self):
         before = dict(DEFAULT_BENCHMARK_OPTIONS)
-        InferencexWorkload(benchmark_options={"model": "other/model", "num_prompts": 8})
+        InferencexWorkload(image_name=INFERENCEX_IMAGE, benchmark_options={"model": "other/model", "num_prompts": 8})
         assert dict(DEFAULT_BENCHMARK_OPTIONS) == before
 
     def test_container_name_defaults_to_a_unique_name(self):
         # Not a fixed name: a container an earlier run left behind would make this one fail
         # with "name already in use". Not anonymous either, or nothing could remove it.
-        first, second = InferencexWorkload(), InferencexWorkload()
+        first, second = InferencexWorkload(image_name=INFERENCEX_IMAGE), InferencexWorkload(image_name=INFERENCEX_IMAGE)
         assert first.container_name != second.container_name
         assert first.container_name.startswith("inferencex-")
-        assert first.build_command()[first.build_command().index("--name") + 1] == first.container_name
+        cmd = run_argv(first.build_command())
+        assert cmd[cmd.index("--name") + 1] == first.container_name
 
     def test_explicit_container_name_is_used_verbatim(self):
-        workload = InferencexWorkload(container_name="mine")
+        workload = InferencexWorkload(image_name=INFERENCEX_IMAGE, container_name="mine")
         assert workload.container_name == "mine"
-        assert workload.build_command()[workload.build_command().index("--name") + 1] == "mine"
+        cmd = run_argv(workload.build_command())
+        assert cmd[cmd.index("--name") + 1] == "mine"
 
     def test_container_is_labelled_for_orphan_sweeps(self):
         # Lets a caller find containers this framework started without knowing their names:
         # docker ps -aq --filter label=production-test-framework.workload
-        workload = InferencexWorkload()
-        cmd = workload.build_command()
+        workload = InferencexWorkload(image_name=INFERENCEX_IMAGE)
+        cmd = run_argv(workload.build_command())
         assert cmd[cmd.index("--label") + 1] == f"{CONTAINER_LABEL}={workload.container_name}"
 
     def test_env_and_docker_extra_args_precede_the_image(self):
-        cmd = InferencexWorkload(
-            env={"HF_TOKEN": "secret"},
-            docker_extra_args=("-v", "/tmp/out:/out"),
-        ).build_command()
-        image_index = cmd.index("openmosaic/inferencex:latest")
+        cmd = run_argv(
+            InferencexWorkload(
+                image_name=INFERENCEX_IMAGE,
+                env={"HF_TOKEN": "secret"},
+                docker_extra_args=("-v", "/tmp/out:/out"),
+            ).build_command()
+        )
+        image_index = cmd.index(INFERENCEX_IMAGE)
         assert cmd[image_index - 4 : image_index] == [
             "-e",
             "HF_TOKEN=secret",
@@ -516,6 +566,7 @@ class TestInferencexCommand:
     def test_extra_args_come_last_so_they_can_override(self):
         cmd = benchmark_argv(
             InferencexWorkload(
+                image_name=INFERENCEX_IMAGE,
                 benchmark_options={"num_prompts": 64},
                 benchmark_extra_args=("--num-prompts", "128"),
             ).build_command()
@@ -1186,7 +1237,7 @@ class TestContainerCleanup:
 
     def test_container_removed_after_a_successful_run(self, mock_inferencex_run, no_real_docker_cleanup):
         inferencex_rm = no_real_docker_cleanup
-        w = InferencexWorkload()
+        w = InferencexWorkload(image_name=INFERENCEX_IMAGE)
         w.start()
         w._completion_fut.result(timeout=10.0)
 
@@ -1195,7 +1246,7 @@ class TestContainerCleanup:
 
     def test_container_removed_after_a_stop(self, mock_inferencex_run, no_real_docker_cleanup):
         inferencex_rm = no_real_docker_cleanup
-        w = InferencexWorkload()
+        w = InferencexWorkload(image_name=INFERENCEX_IMAGE)
         w.start()
         w.stop()
 
@@ -1207,7 +1258,7 @@ class TestContainerCleanup:
         # errors early leaves the container behind for every later run to trip over.
         inferencex_rm = no_real_docker_cleanup
         mock_inferencex_run.return_value = CommandResult(returncode=1, stdout="", stderr="boom")
-        w = InferencexWorkload()
+        w = InferencexWorkload(image_name=INFERENCEX_IMAGE)
         w.start()
         with pytest.raises(RuntimeError, match="boom"):
             w._completion_fut.result(timeout=10.0)
@@ -1243,7 +1294,7 @@ class TestContainerCleanup:
         # a bad one failed.
         inferencex_rm = no_real_docker_cleanup
         inferencex_rm.side_effect = RuntimeError("docker unreachable")
-        w = InferencexWorkload()
+        w = InferencexWorkload(image_name=INFERENCEX_IMAGE)
         w.start()
         w._completion_fut.result(timeout=10.0)
 

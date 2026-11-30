@@ -61,14 +61,17 @@ class DockerContainerMixin:
             args.extend([flag, f"{key}={value}"])
         return args
 
-    def docker_run_argv(self, *flags: str) -> list[str]:
+    def docker_run_argv(self, *flags: str, remove: bool = True) -> list[str]:
         """
         The ``docker run`` portion of a command, up to and including the image.
+
+        *remove* adds ``--rm``. Pass False to keep the stopped container, for example to copy
+        files out of it; :meth:`_cleanup_after_run` removes it.
         """
         return [
             "docker",
             "run",
-            "--rm",
+            *(["--rm"] if remove else []),
             "-t",
             *flags,
             "--name",
