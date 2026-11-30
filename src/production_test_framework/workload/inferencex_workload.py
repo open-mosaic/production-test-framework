@@ -10,9 +10,11 @@ launches a server.
 """
 
 import json
+import os
 import posixpath
 import re
-import shlex
+import shutil
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -27,7 +29,6 @@ __all__ = [
     "DEFAULT_AGENTIC_OPTIONS",
     "DEFAULT_BENCHMARK_OPTIONS",
     "DEFAULT_INFERENCEX_MODE",
-    "JSON_RESULT_INDICATOR",
     "BenchmarkCancelled",
     "BenchmarkResultMissing",
     "InferencexBenchmarkResult",
@@ -36,20 +37,15 @@ __all__ = [
     "WorkloadCancelled",
     "benchmark_option_argv",
     "inferencex_options",
-    "parse_benchmark_result_json",
+    "parse_benchmark_result",
 ]
 
 BenchmarkCancelled = WorkloadCancelled
 
 
 class BenchmarkResultMissing(RuntimeError):
-    """Raised when a run's stdout carries no usable JSON result."""
+    """Raised when a run wrote no usable JSON result."""
 
-
-# Printed immediately before the JSON so the split point is explicit rather than inferred by
-# hunting for the last "{" in a stream that also contains a summary table and any warnings the
-# script emitted.
-JSON_RESULT_INDICATOR = "---INFERENCEX-RESULT-JSON---"
 
 # Applied under whatever the caller passes, so a bare InferencexWorkload() still targets the
 # usual single-node vLLM stack. This is data, not logic -- the class attaches no meaning to
@@ -69,7 +65,8 @@ DEFAULT_BENCHMARK_OPTIONS: Mapping[str, Any] = {
     "result_filename": "inferencex-result.json",
 }
 
-# The benchmark client image's working directory, where a relative ``result_dir`` resolves.
+# The benchmark client image's results directory and working directory. The output directory is
+# bind-mounted here, and a relative ``result_dir`` resolves here.
 CONTAINER_WORKDIR = "/results"
 
 # The image entrypoint's command that runs ``benchmark_serving`` with the flags unchanged.
@@ -200,39 +197,27 @@ def _metric_key(label: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_")
 
 
-def parse_benchmark_result_json(output: str) -> InferencexBenchmarkResult:
+def parse_benchmark_result(payload: str, raw_output: str = "") -> InferencexBenchmarkResult:
     """
-    Read the JSON result out of a run's stdout.
+    Read the JSON result that ``--save-result`` wrote.
 
-    The run appends :data:`JSON_RESULT_INDICATOR` and then the file written by ``--save-result``, so
-    everything after the last indicator is the result object.
+    *payload* is the file's text. *raw_output* is the run's stdout, kept on the result for
+    debugging.
 
-    Raises :class:`BenchmarkResultMissing` when the indicator is absent, when what follows it is not
-    valid JSON, or when it is not an object.
-
+    Raises :class:`BenchmarkResultMissing` when *payload* is not valid JSON, or when it is not an
+    object.
     """
-    _, indicator, payload = output.rpartition(JSON_RESULT_INDICATOR)
-    if not indicator:
-        raise BenchmarkResultMissing(
-            f"no {JSON_RESULT_INDICATOR} in the benchmark output, so it wrote no JSON result. "
-            "Was save_result turned off, or did the run fail before writing it? "
-            "The full output is on the workload's command_result."
-        )
-
     try:
         data = json.loads(payload)
     except ValueError as exc:
         raise BenchmarkResultMissing(
-            f"the text after {JSON_RESULT_INDICATOR} is not valid JSON: {exc}. "
-            "The full output is on the workload's command_result."
+            f"the benchmark result is not valid JSON: {exc}. The full output is on the workload's command_result."
         ) from exc
 
     if not isinstance(data, dict):
-        raise BenchmarkResultMissing(
-            f"expected a JSON object after {JSON_RESULT_INDICATOR}, got {type(data).__name__}."
-        )
+        raise BenchmarkResultMissing(f"expected a JSON object as the benchmark result, got {type(data).__name__}.")
 
-    result = InferencexBenchmarkResult(raw_output=output)
+    result = InferencexBenchmarkResult(raw_output=raw_output)
     for name, value in data.items():
         # bool is an int subclass, and a flag recorded in the result is not a measurement.
         if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -287,14 +272,19 @@ def benchmark_option_argv(options: Mapping[str, Any]) -> list[str]:
 class InferencexWorkload(DockerContainerMixin, CommandWorkload):
     """
     Run InferenceX ``benchmark_serving`` in the InferenceX benchmark client image, on the same
-    host (requires ``docker`` on PATH; often used with a mounted Docker socket).
+    host (requires ``docker`` on PATH).
 
     The image runs as built: its entrypoint gets ``serving`` and the benchmark flags. The image
     must be an InferenceX benchmark client image (``inferencex-bench``), so a test must give the
     image it runs as *image_name*.
 
-    The container is kept after it exits, so the host can copy the ``--save-result`` file out of
-    it with ``docker cp``. :meth:`_cleanup_after_run` removes it.
+    A host directory is bind-mounted at the image's ``/results``, and the run reads the
+    ``--save-result`` file from it. Give *output_dir* to keep the output, for example the
+    ``--save-detailed`` data: the directory is created when missing and is not removed. Without
+    it, each run uses a temporary directory that is removed when the run ends. The container runs
+    as the user that runs this process, so that user owns the files.
+
+    The directory is a host path, so the Docker daemon must run on this machine.
     """
 
     workload_name = "Inferencex"
@@ -305,6 +295,7 @@ class InferencexWorkload(DockerContainerMixin, CommandWorkload):
         *,
         image_name: str,
         container_name: str | None = None,
+        output_dir: str | os.PathLike[str] | None = None,
         benchmark_options: Mapping[str, Any] | None = None,
         benchmark_extra_args: tuple[str, ...] = (),
         docker_exec_timeout: float = 600.0,
@@ -324,11 +315,27 @@ class InferencexWorkload(DockerContainerMixin, CommandWorkload):
         self._benchmark_options = {**DEFAULT_BENCHMARK_OPTIONS, **(benchmark_options or {})}
         self._benchmark_extra_args = benchmark_extra_args
         self._docker_exec_timeout = docker_exec_timeout
+        self._keep_output = output_dir is not None
+        self._output_dir = os.path.abspath(
+            output_dir if output_dir is not None else os.path.join(tempfile.gettempdir(), self.container_name)
+        )
+
+        path = self._result_path()
+        if path is not None and posixpath.commonpath([path, CONTAINER_WORKDIR]) != CONTAINER_WORKDIR:
+            raise ValueError(
+                f"the result file {path} is outside {CONTAINER_WORKDIR}, the only directory that "
+                "reaches the host: give result_dir under it, or a relative one"
+            )
 
     @property
     def benchmark_options(self) -> dict[str, Any]:
         """The effective options, defaults included -- useful for logging what a run was given."""
         return dict(self._benchmark_options)
+
+    @property
+    def output_dir(self) -> str:
+        """The host directory mounted at the container's ``/results``."""
+        return self._output_dir
 
     def _benchmark_inner_argv(self) -> list[str]:
         return [
@@ -354,25 +361,55 @@ class InferencexWorkload(DockerContainerMixin, CommandWorkload):
         path = f"{directory}/{filename}" if directory else str(filename)
         return posixpath.normpath(posixpath.join(CONTAINER_WORKDIR, path))
 
+    def _host_result_path(self) -> str | None:
+        """Where the ``--save-result`` file appears on the host, or None when it is turned off."""
+        path = self._result_path()
+        if path is None:
+            return None
+        return os.path.join(self._output_dir, posixpath.relpath(path, CONTAINER_WORKDIR))
+
     def build_command(self) -> list[str]:
         # --network host is what lets a host/port endpoint reach a server published on the
         # host; everything else about the docker invocation is the base class's.
-        run = [*self.docker_run_argv("--network", "host", remove=False), *self._benchmark_inner_argv()]
-        path = self._result_path()
-        if path is None:
-            return run
-        # The entrypoint runs only its own commands, so the result file is copied out of the
-        # stopped container by the host. `docker cp ... -` writes a tar stream; tar -xO prints
-        # the one file in it.
-        source = f"{self.container_name}:{path}"
-        script = (
-            f"{shlex.join(run)} && echo {shlex.quote(JSON_RESULT_INDICATOR)} "
-            f"&& docker cp {shlex.quote(source)} - | tar -xOf -"
-        )
-        return ["sh", "-c", script]
+        return [
+            *self.docker_run_argv(
+                "--network",
+                "host",
+                "--user",
+                f"{os.getuid()}:{os.getgid()}",
+                "-v",
+                f"{self._output_dir}:{CONTAINER_WORKDIR}",
+            ),
+            *self._benchmark_inner_argv(),
+        ]
+
+    def start(self):
+        # Made here, not by Docker, so the directory belongs to this user and not to root.
+        # benchmark_serving also requires the result directory to exist.
+        path = self._host_result_path()
+        os.makedirs(self._output_dir if path is None else os.path.dirname(path), exist_ok=True)
+        super().start()
 
     def parse_output(self, result: CommandResult) -> InferencexBenchmarkResult:
-        return parse_benchmark_result_json(result.stdout)
+        path = self._host_result_path()
+        if path is None:
+            raise BenchmarkResultMissing(
+                "save_result or result_filename is turned off, so the run wrote no JSON result."
+            )
+        try:
+            with open(path, encoding="utf-8") as file:
+                payload = file.read()
+        except FileNotFoundError as exc:
+            raise BenchmarkResultMissing(
+                f"the run wrote no result file at {path}. Did it fail before writing it? "
+                "The full output is on the workload's command_result."
+            ) from exc
+        return parse_benchmark_result(payload, raw_output=result.stdout)
+
+    def _cleanup_after_run(self) -> None:
+        super()._cleanup_after_run()
+        if not self._keep_output:
+            shutil.rmtree(self._output_dir, ignore_errors=True)
 
     def _empty_result(self) -> InferencexBenchmarkResult | None:
         return None

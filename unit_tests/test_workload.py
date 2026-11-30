@@ -4,8 +4,9 @@
 """Unit tests for workload base and concrete workload classes."""
 
 import json
-import shlex
+import os
 import subprocess
+import tempfile
 import threading
 import time
 from unittest.mock import MagicMock, patch
@@ -28,13 +29,12 @@ from production_test_framework.workload.docker_mixin import DockerContainerMixin
 from production_test_framework.workload.inferencex_workload import (
     DEFAULT_AGENTIC_OPTIONS,
     DEFAULT_BENCHMARK_OPTIONS,
-    JSON_RESULT_INDICATOR,
     BenchmarkResultMissing,
     InferencexMode,
     InferencexWorkload,
     benchmark_option_argv,
     inferencex_options,
-    parse_benchmark_result_json,
+    parse_benchmark_result,
 )
 from production_test_framework.workload.nccl_workload import (
     NcclTest,
@@ -50,13 +50,13 @@ def mock_inferencex_run():
     """
     Stand in for the docker run subprocess, returning a successful benchmark result.
 
-    The stdout has to be a parseable run -- indicator and JSON -- because parse_output now
-    raises on anything else, which would fail these lifecycle tests for the wrong reason.
+    The run has to write a parseable result file into the mounted directory, because
+    parse_output raises without one, which would fail these lifecycle tests for the wrong reason.
     """
     with patch(
         "production_test_framework.workload.command_workload.run_cancellable_command",
     ) as m:
-        m.return_value = CommandResult(returncode=0, stdout=BENCHMARK_SERVING_OUTPUT, stderr="")
+        m.side_effect = fake_benchmark_run
         yield m
 
 
@@ -132,15 +132,26 @@ BENCHMARK_RESULT_JSON = json.dumps(
     }
 )
 
-BENCHMARK_SERVING_OUTPUT = f"""\
+BENCHMARK_SERVING_OUTPUT = """\
 Starting main benchmark run...
 Traffic request rate: inf
 ============ Serving Benchmark Result ============
 Successful requests:                     512
 ==================================================
-{JSON_RESULT_INDICATOR}
-{BENCHMARK_RESULT_JSON}
 """
+
+
+def write_result_into_mount(cmd: list[str], payload: str = BENCHMARK_RESULT_JSON) -> None:
+    """Write *payload* where the run in *cmd* writes its result: the default file in the mount."""
+    host_dir = cmd[cmd.index("-v") + 1].rsplit(":", 1)[0]
+    with open(os.path.join(host_dir, "inferencex-result.json"), "w", encoding="utf-8") as file:
+        file.write(payload)
+
+
+def fake_benchmark_run(cmd, **_kwargs) -> CommandResult:
+    """A successful run: the result file in the mounted directory, the summary on stdout."""
+    write_result_into_mount(cmd)
+    return CommandResult(returncode=0, stdout=BENCHMARK_SERVING_OUTPUT, stderr="")
 
 
 class TestWorkloadStatus:
@@ -270,13 +281,9 @@ class TestInferencexWorkload:
         with patch(
             "production_test_framework.workload.command_workload.run_cancellable_command",
         ) as m:
-            # Parseable output -- indicator and JSON. parse_output raises on anything else, which
-            # would fail these lifecycle tests for a reason they are not about.
-            m.return_value = CommandResult(
-                returncode=0,
-                stdout=BENCHMARK_SERVING_OUTPUT,
-                stderr="",
-            )
+            # Writes a parseable result file. parse_output raises without one, which would fail
+            # these lifecycle tests for a reason they are not about.
+            m.side_effect = fake_benchmark_run
             yield m
 
     def test_is_workload_subclass(self):
@@ -297,6 +304,12 @@ class TestInferencexWorkload:
         w.shutdown_executor(wait=True, cancel_futures=True)
 
     def test_stop_returns_to_stopped(self, mock_inferencex_run):
+        def run_until_cancel(cmd, *, cancel_event, **kwargs):
+            # Still running when stop() is called, so a completed run cannot win the race.
+            cancel_event.wait(timeout=10.0)
+            return CommandResult(returncode=-1, stdout="", stderr="cancelled")
+
+        mock_inferencex_run.side_effect = run_until_cancel
         w = InferencexWorkload(image_name=INFERENCEX_IMAGE)
         w.start()
         w.stop()
@@ -327,7 +340,7 @@ class TestInferencexWorkload:
         )
         w.start()
         w._completion_fut.result(timeout=10.0)
-        cmd = run_argv(mock_inferencex_run.call_args[0][0])
+        cmd = mock_inferencex_run.call_args[0][0]
         assert cmd[:2] == ["docker", "run"]
         inner = benchmark_argv(cmd)
         assert inner[inner.index("--host") + 1] == "vllm.svc"
@@ -361,14 +374,58 @@ class TestInferencexWorkload:
         assert w.get_result().runtime is not None
         w.shutdown_executor(wait=True)
 
+    def test_result_is_read_from_the_mounted_directory(self, mock_inferencex_run):
+        w = InferencexWorkload(image_name=INFERENCEX_IMAGE)
+        w.start()
+        result = w._completion_fut.result(timeout=10.0)
+        assert result.successful_requests == 512
+        assert result.raw_output == BENCHMARK_SERVING_OUTPUT
+        w.shutdown_executor(wait=True)
+
+    def test_temporary_output_dir_is_removed_after_the_run(self, mock_inferencex_run):
+        w = InferencexWorkload(image_name=INFERENCEX_IMAGE)
+        w.start()
+        w._completion_fut.result(timeout=10.0)
+        assert not os.path.exists(w.output_dir)
+        w.shutdown_executor(wait=True)
+
+    def test_given_output_dir_is_created_and_kept(self, mock_inferencex_run, tmp_path):
+        out = tmp_path / "out"
+        w = InferencexWorkload(image_name=INFERENCEX_IMAGE, output_dir=out)
+        w.start()
+        w._completion_fut.result(timeout=10.0)
+        assert (out / "inferencex-result.json").is_file()
+        w.shutdown_executor(wait=True)
+
+    def test_start_creates_the_result_subdirectory(self, mock_inferencex_run, tmp_path):
+        # benchmark_serving refuses a --result-dir that does not exist.
+        w = InferencexWorkload(
+            image_name=INFERENCEX_IMAGE,
+            output_dir=tmp_path,
+            benchmark_options={"result_dir": "/results/run1"},
+        )
+        w.start()
+        w._completion_fut.exception(timeout=10.0)
+        assert (tmp_path / "run1").is_dir()
+        w.shutdown_executor(wait=True)
+
+    def test_missing_result_file_fails_the_run(self, mock_inferencex_run):
+        mock_inferencex_run.side_effect = lambda *_a, **_k: CommandResult(returncode=0, stdout="", stderr="")
+        w = InferencexWorkload(image_name=INFERENCEX_IMAGE)
+        w.start()
+        with pytest.raises(BenchmarkResultMissing, match="no result file"):
+            w._completion_fut.result(timeout=10.0)
+        assert not os.path.exists(w.output_dir)
+        w.shutdown_executor(wait=True)
+
     def test_second_start_raises_when_already_running(self, mock_inferencex_run):
         block = threading.Event()
 
-        def slow_run(*_args, **_kwargs):
+        def slow_run(cmd, **kwargs):
             block.wait(timeout=60.0)
             # Parseable, so the run this test unblocks at the end finishes cleanly rather than
             # raising over output this test does not care about.
-            return CommandResult(returncode=0, stdout=BENCHMARK_SERVING_OUTPUT, stderr="")
+            return fake_benchmark_run(cmd, **kwargs)
 
         mock_inferencex_run.side_effect = slow_run
         w = InferencexWorkload(image_name=INFERENCEX_IMAGE)
@@ -387,39 +444,34 @@ class TestInferencexWorkload:
 INFERENCEX_IMAGE = "ghcr.io/thurttdd/inferencex-bench:0.1.0-rc.1"
 
 
-def run_argv(cmd: list[str]) -> list[str]:
-    """
-    The ``docker run`` argv of a command, unwrapped from the host ``sh -c`` script.
-
-    With a result to read, the run is wrapped in a script that copies the result out of the
-    container. This splits at the ``&&`` that separates the run from the result-copying tail.
-    """
-    return shlex.split(cmd[-1].split("&&")[0]) if cmd[0] == "sh" else cmd
-
-
 def benchmark_argv(cmd: list[str]) -> list[str]:
     """The benchmark's own argv: what follows the image's ``serving`` command."""
-    argv = run_argv(cmd)
-    return argv[argv.index("serving") + 1 :]
+    return cmd[cmd.index("serving") + 1 :]
 
 
 def expected_inferencex_command(name: str) -> list[str]:
     """The full argv a default InferencexWorkload emits, for the container called *name*.
 
     Frozen on purpose: consumers construct this workload with only an image and a timeout, so
-    drift here changes what they run. The container name and its label are the only parts that
-    vary between instances -- they are generated per run so a container left behind by an
-    earlier run cannot block the next one, and so cleanup has something to remove.
+    drift here changes what they run. The container name, its label and the temporary output
+    directory named after it are the only parts that vary between instances -- they are
+    generated per run so a container left behind by an earlier run cannot block the next one,
+    and so cleanup has something to remove.
 
-    The image runs with its own entrypoint, so the JSON written by --save-result is copied out
-    of the stopped container by the host with `docker cp`; that is why the run has no --rm.
+    The image runs with its own entrypoint, as the calling user, with a host directory mounted
+    at /results where --save-result writes.
     """
-    run = [
+    return [
         "docker",
         "run",
+        "--rm",
         "-t",
         "--network",
         "host",
+        "--user",
+        f"{os.getuid()}:{os.getgid()}",
+        "-v",
+        f"{os.path.join(tempfile.gettempdir(), name)}:/results",
         "--name",
         name,
         "--label",
@@ -442,12 +494,6 @@ def expected_inferencex_command(name: str) -> list[str]:
         "--result-filename",
         "inferencex-result.json",
     ]
-    return [
-        "sh",
-        "-c",
-        f"{shlex.join(run)} && echo {JSON_RESULT_INDICATOR} "
-        f"&& docker cp {name}:/results/inferencex-result.json - | tar -xOf -",
-    ]
 
 
 class TestInferencexCommand:
@@ -455,14 +501,19 @@ class TestInferencexCommand:
 
     def test_image_runs_with_its_own_entrypoint(self):
         # No --entrypoint and no PYTHONPATH override: the image's entrypoint gets `serving`.
-        run = run_argv(InferencexWorkload(image_name=INFERENCEX_IMAGE).build_command())
-        assert "--entrypoint" not in run
-        assert not any(arg.startswith("PYTHONPATH=") for arg in run)
-        assert run[run.index(INFERENCEX_IMAGE) + 1] == "serving"
+        cmd = InferencexWorkload(image_name=INFERENCEX_IMAGE).build_command()
+        assert "--entrypoint" not in cmd
+        assert not any(arg.startswith("PYTHONPATH=") for arg in cmd)
+        assert cmd[cmd.index(INFERENCEX_IMAGE) + 1] == "serving"
 
-    def test_container_is_kept_so_the_result_can_be_copied_out(self):
-        run = run_argv(InferencexWorkload(image_name=INFERENCEX_IMAGE).build_command())
-        assert "--rm" not in run
+    def test_output_dir_is_mounted_at_results(self, tmp_path):
+        cmd = InferencexWorkload(image_name=INFERENCEX_IMAGE, output_dir=tmp_path).build_command()
+        assert cmd[cmd.index("-v") + 1] == f"{tmp_path}:/results"
+
+    def test_runs_as_the_calling_user(self):
+        # So the files in the mounted directory belong to the user that reads them.
+        cmd = InferencexWorkload(image_name=INFERENCEX_IMAGE).build_command()
+        assert cmd[cmd.index("--user") + 1] == f"{os.getuid()}:{os.getgid()}"
 
     def test_image_name_is_required(self):
         with pytest.raises(TypeError):
@@ -470,18 +521,18 @@ class TestInferencexCommand:
         with pytest.raises(ValueError, match="image_name"):
             InferencexWorkload(image_name="")
 
-    def test_absolute_result_dir_is_copied_from_as_written(self):
-        cmd = InferencexWorkload(
+    def test_result_dir_under_results_is_accepted(self):
+        workload = InferencexWorkload(
             image_name=INFERENCEX_IMAGE,
-            container_name="c",
-            benchmark_options={"result_dir": "/tmp/out", "result_filename": "r.json"},
-        ).build_command()
-        assert "docker cp c:/tmp/out/r.json - | tar -xOf -" in cmd[-1]
+            output_dir="/host/out",
+            benchmark_options={"result_dir": "/results/run1", "result_filename": "r.json"},
+        )
+        assert workload._host_result_path() == "/host/out/run1/r.json"
 
-    def test_without_save_result_the_run_is_not_wrapped(self):
-        cmd = InferencexWorkload(image_name=INFERENCEX_IMAGE, benchmark_options={"save_result": False}).build_command()
-        assert cmd[:2] == ["docker", "run"]
-        assert "docker cp" not in " ".join(cmd)
+    def test_result_dir_outside_results_is_rejected(self):
+        # Only /results is mounted, so a file written anywhere else never reaches the host.
+        with pytest.raises(ValueError, match="outside /results"):
+            InferencexWorkload(image_name=INFERENCEX_IMAGE, benchmark_options={"result_dir": "/tmp"})
 
     def test_default_command_matches_expected_argv(self):
         workload = InferencexWorkload(image_name=INFERENCEX_IMAGE, docker_exec_timeout=1200)
@@ -531,30 +582,28 @@ class TestInferencexCommand:
         first, second = InferencexWorkload(image_name=INFERENCEX_IMAGE), InferencexWorkload(image_name=INFERENCEX_IMAGE)
         assert first.container_name != second.container_name
         assert first.container_name.startswith("inferencex-")
-        cmd = run_argv(first.build_command())
+        cmd = first.build_command()
         assert cmd[cmd.index("--name") + 1] == first.container_name
 
     def test_explicit_container_name_is_used_verbatim(self):
         workload = InferencexWorkload(image_name=INFERENCEX_IMAGE, container_name="mine")
         assert workload.container_name == "mine"
-        cmd = run_argv(workload.build_command())
+        cmd = workload.build_command()
         assert cmd[cmd.index("--name") + 1] == "mine"
 
     def test_container_is_labelled_for_orphan_sweeps(self):
         # Lets a caller find containers this framework started without knowing their names:
         # docker ps -aq --filter label=production-test-framework.workload
         workload = InferencexWorkload(image_name=INFERENCEX_IMAGE)
-        cmd = run_argv(workload.build_command())
+        cmd = workload.build_command()
         assert cmd[cmd.index("--label") + 1] == f"{CONTAINER_LABEL}={workload.container_name}"
 
     def test_env_and_docker_extra_args_precede_the_image(self):
-        cmd = run_argv(
-            InferencexWorkload(
-                image_name=INFERENCEX_IMAGE,
-                env={"HF_TOKEN": "secret"},
-                docker_extra_args=("-v", "/tmp/out:/out"),
-            ).build_command()
-        )
+        cmd = InferencexWorkload(
+            image_name=INFERENCEX_IMAGE,
+            env={"HF_TOKEN": "secret"},
+            docker_extra_args=("-v", "/tmp/out:/out"),
+        ).build_command()
         image_index = cmd.index(INFERENCEX_IMAGE)
         assert cmd[image_index - 4 : image_index] == [
             "-e",
@@ -672,10 +721,10 @@ class TestInferencexOptions:
 
 
 class TestBenchmarkResultJsonParsing:
-    """Tests for reading the --save-result JSON out of a run's stdout."""
+    """Tests for reading the --save-result JSON."""
 
     def test_parses_summary_fields(self):
-        r = parse_benchmark_result_json(BENCHMARK_SERVING_OUTPUT)
+        r = parse_benchmark_result(BENCHMARK_RESULT_JSON, BENCHMARK_SERVING_OUTPUT)
         # Several of these are spelled differently in the JSON than the property that reads
         # them -- completed, duration, total_output_tokens, output_throughput -- so this is the
         # regression guard on that mapping.
@@ -690,7 +739,7 @@ class TestBenchmarkResultJsonParsing:
         assert r.passed is True
 
     def test_parses_percentile_latencies(self):
-        latency = parse_benchmark_result_json(BENCHMARK_SERVING_OUTPUT).latency_ms
+        latency = parse_benchmark_result(BENCHMARK_RESULT_JSON, BENCHMARK_SERVING_OUTPUT).latency_ms
         assert latency["mean_ttft"] == 341.84747221679635
         assert latency["median_ttft"] == 340.8126045000017
         assert latency["p99_ttft"] == 475.53700237995713
@@ -699,13 +748,13 @@ class TestBenchmarkResultJsonParsing:
         assert latency["mean_tpot"] == 31.38726279315329
 
     def test_carries_families_the_printed_block_never_had(self):
-        latency = parse_benchmark_result_json(BENCHMARK_SERVING_OUTPUT).latency_ms
+        latency = parse_benchmark_result(BENCHMARK_RESULT_JSON, BENCHMARK_SERVING_OUTPUT).latency_ms
         assert latency["std_ttft"] == 63.713206116146715
         assert latency["mean_itl"] == 31.387265713751834
         assert latency["p99_e2el"] == 4456.193843490014
 
     def test_metrics_dict_exposes_normalised_json_keys(self):
-        m = parse_benchmark_result_json(BENCHMARK_SERVING_OUTPUT).metrics
+        m = parse_benchmark_result(BENCHMARK_RESULT_JSON, BENCHMARK_SERVING_OUTPUT).metrics
         assert m["completed"] == 512
         assert m["duration"] == 34.77475159900007
         assert m["total_token_throughput"] == 9422.928559737642
@@ -716,53 +765,41 @@ class TestBenchmarkResultJsonParsing:
         # A field added upstream lands in .metrics with no change to the parser.
         data = json.loads(BENCHMARK_RESULT_JSON)
         data["Invented Upstream Metric (widgets)"] = 12.5
-        r = parse_benchmark_result_json(f"{JSON_RESULT_INDICATOR}\n{json.dumps(data)}")
+        r = parse_benchmark_result(json.dumps(data))
         assert r.metrics["invented_upstream_metric_widgets"] == 12.5
         assert r.total_input_tokens == 262144
 
     def test_non_numeric_fields_are_not_metrics(self):
-        m = parse_benchmark_result_json(BENCHMARK_SERVING_OUTPUT).metrics
+        m = parse_benchmark_result(BENCHMARK_RESULT_JSON, BENCHMARK_SERVING_OUTPUT).metrics
         for key in ("date", "backend", "model_id", "tokenizer_id", "request_rate"):
             assert key not in m
-        # ...but they remain visible for debugging.
-        assert "Qwen/Qwen3-32B" in parse_benchmark_result_json(BENCHMARK_SERVING_OUTPUT).raw_output
 
     def test_goodput_absent_when_not_requested(self):
         # Null in the JSON, under a key that carries a trailing colon upstream.
-        assert parse_benchmark_result_json(BENCHMARK_SERVING_OUTPUT).request_goodput is None
+        assert parse_benchmark_result(BENCHMARK_RESULT_JSON, BENCHMARK_SERVING_OUTPUT).request_goodput is None
 
     def test_goodput_read_through_the_trailing_colon_key(self):
         data = json.loads(BENCHMARK_RESULT_JSON)
         data["request_goodput:"] = 12.25
-        r = parse_benchmark_result_json(f"{JSON_RESULT_INDICATOR}\n{json.dumps(data)}")
+        r = parse_benchmark_result(json.dumps(data))
         assert r.request_goodput == 12.25
-
-    def test_summary_block_above_the_indicator_is_ignored(self):
-        # The printed table is still in stdout and must not be mistaken for the result.
-        r = parse_benchmark_result_json(BENCHMARK_SERVING_OUTPUT)
-        assert r.successful_requests == 512
-        assert "successful_requests" not in r.metrics
-
-    def test_missing_indicator_raises(self):
-        with pytest.raises(BenchmarkResultMissing, match=JSON_RESULT_INDICATOR):
-            parse_benchmark_result_json("Traceback (most recent call last):\n  boom\n")
 
     def test_malformed_json_raises(self):
         with pytest.raises(BenchmarkResultMissing, match="not valid JSON"):
-            parse_benchmark_result_json(f"{JSON_RESULT_INDICATOR}\n{{not json at all")
+            parse_benchmark_result("{not json at all")
 
     def test_non_object_json_raises(self):
         with pytest.raises(BenchmarkResultMissing, match="expected a JSON object"):
-            parse_benchmark_result_json(f"{JSON_RESULT_INDICATOR}\n[1, 2, 3]")
+            parse_benchmark_result("[1, 2, 3]")
 
     def test_empty_output_raises(self):
         with pytest.raises(BenchmarkResultMissing):
-            parse_benchmark_result_json("")
+            parse_benchmark_result("")
 
     def test_zero_completed_requests_is_not_passed(self):
         data = json.loads(BENCHMARK_RESULT_JSON)
         data["completed"] = 0
-        r = parse_benchmark_result_json(f"{JSON_RESULT_INDICATOR}\n{json.dumps(data)}")
+        r = parse_benchmark_result(json.dumps(data))
         assert r.successful_requests == 0
         assert r.passed is False
 
@@ -1257,7 +1294,7 @@ class TestContainerCleanup:
         # The container must go even when the command itself failed; otherwise a run that
         # errors early leaves the container behind for every later run to trip over.
         inferencex_rm = no_real_docker_cleanup
-        mock_inferencex_run.return_value = CommandResult(returncode=1, stdout="", stderr="boom")
+        mock_inferencex_run.side_effect = lambda *_a, **_k: CommandResult(returncode=1, stdout="", stderr="boom")
         w = InferencexWorkload(image_name=INFERENCEX_IMAGE)
         w.start()
         with pytest.raises(RuntimeError, match="boom"):
@@ -1467,7 +1504,9 @@ class TestDockerContainerMixin:
         assert mro.index(DockerContainerMixin) < mro.index(CommandWorkload), (
             f"{workload.__name__} must list DockerContainerMixin first"
         )
-        assert workload._cleanup_after_run is DockerContainerMixin._cleanup_after_run
+        # The first class to define the cleanup must be the mixin, or one that extends it.
+        owner = next(cls for cls in mro if "_cleanup_after_run" in vars(cls))
+        assert issubclass(owner, DockerContainerMixin)
 
     def test_cooperative_init_passes_the_rest_down_the_mro(self):
         # The mixin consumes only its own arguments; everything else has to reach the
