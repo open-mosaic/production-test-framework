@@ -73,9 +73,11 @@ CONTAINER_WORKDIR = PurePosixPath("/results")
 # The image entrypoint's command that runs ``benchmark_serving`` with the flags unchanged.
 SERVING_COMMAND = "serving"
 
-# Flags that set where the result is written. They come only from benchmark_options, where the
-# workload can check them, and never from benchmark_extra_args.
-_RESULT_PATH_FLAGS = ("--result-dir", "--result-filename")
+# Flags that set where the result is written. They come only from these benchmark_options keys,
+# where the workload can check them: never from benchmark_extra_args, or from another spelling
+# of the key.
+_RESULT_PATH_OPTIONS = {"--result-dir": "result_dir", "--result-filename": "result_filename"}
+_RESULT_PATH_FLAGS = tuple(_RESULT_PATH_OPTIONS)
 
 
 class InferencexMode(StrEnum):
@@ -325,6 +327,15 @@ class InferencexWorkload(DockerContainerMixin, CommandWorkload):
         # Set by start() for each run when no output_dir was given.
         self._output_dir = self._given_output_dir
 
+        for key in self._benchmark_options:
+            # benchmark_serving uses vLLM's FlexibleArgumentParser when vLLM is installed, which
+            # reads "_" in a flag as "-".
+            flag = _flag_for(key).replace("_", "-")
+            if flag in _RESULT_PATH_OPTIONS and key != _RESULT_PATH_OPTIONS[flag]:
+                raise ValueError(
+                    f"benchmark_options key {key!r} is not allowed: use {_RESULT_PATH_OPTIONS[flag]!r}, "
+                    "so the workload can find the result"
+                )
         for arg in benchmark_extra_args:
             if arg.split("=", 1)[0] in _RESULT_PATH_FLAGS:
                 raise ValueError(
@@ -396,6 +407,9 @@ class InferencexWorkload(DockerContainerMixin, CommandWorkload):
                 "host",
                 "--user",
                 f"{os.getuid()}:{os.getgid()}",
+                # A relative result_dir resolves here, so it must not depend on the image's WORKDIR.
+                "--workdir",
+                str(CONTAINER_WORKDIR),
                 "-v",
                 f"{self._output_dir}:{CONTAINER_WORKDIR}",
             ),

@@ -533,6 +533,8 @@ def expected_inferencex_command(name: str) -> list[str]:
         "host",
         "--user",
         f"{os.getuid()}:{os.getgid()}",
+        "--workdir",
+        "/results",
         "-v",
         f"{OUTPUT_DIR}:/results",
         "--name",
@@ -591,6 +593,19 @@ class TestInferencexCommand:
             benchmark_options={"result_dir": "/results/run1", "result_filename": "r.json"},
         )
         assert workload._host_result_path() == Path("/host/out/run1/r.json")
+
+    @pytest.mark.parametrize(
+        "key", ["--result-dir", "result-dir", "--result_dir", "--result-filename", "result-filename"]
+    )
+    def test_flag_spellings_of_result_path_options_are_rejected(self, key):
+        # They emit the same flag as result_dir or result_filename, but skip the /results check.
+        with pytest.raises(ValueError, match="is not allowed"):
+            InferencexWorkload(image_name=INFERENCEX_IMAGE, benchmark_options={key: "/tmp"})
+
+    def test_workdir_is_set_to_results(self):
+        # A relative result_dir must resolve inside the mount, whatever the image's WORKDIR is.
+        cmd = InferencexWorkload(image_name=INFERENCEX_IMAGE, output_dir=OUTPUT_DIR).build_command()
+        assert cmd[cmd.index("--workdir") + 1] == "/results"
 
     @pytest.mark.parametrize("arg", ["--result-dir", "--result-filename", "--result-dir=/tmp"])
     def test_result_path_flags_are_rejected_in_extra_args(self, arg):
