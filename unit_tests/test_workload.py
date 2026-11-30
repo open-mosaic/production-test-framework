@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -32,6 +33,7 @@ from production_test_framework.workload.inferencex_workload import (
     BenchmarkResultMissing,
     InferencexMode,
     InferencexWorkload,
+    _remove_tree,
     benchmark_option_argv,
     inferencex_options,
     parse_benchmark_result,
@@ -143,9 +145,8 @@ Successful requests:                     512
 
 def write_result_into_mount(cmd: list[str], payload: str = BENCHMARK_RESULT_JSON) -> None:
     """Write *payload* where the run in *cmd* writes its result: the default file in the mount."""
-    host_dir = cmd[cmd.index("-v") + 1].rsplit(":", 1)[0]
-    with open(os.path.join(host_dir, "inferencex-result.json"), "w", encoding="utf-8") as file:
-        file.write(payload)
+    host_dir = Path(cmd[cmd.index("-v") + 1].rsplit(":", 1)[0])
+    (host_dir / "inferencex-result.json").write_text(payload, encoding="utf-8")
 
 
 def fake_benchmark_run(cmd, **_kwargs) -> CommandResult:
@@ -386,8 +387,18 @@ class TestInferencexWorkload:
         w = InferencexWorkload(image_name=INFERENCEX_IMAGE)
         w.start()
         w._completion_fut.result(timeout=10.0)
-        assert not os.path.exists(w.output_dir)
+        assert not w.output_dir.exists()
         w.shutdown_executor(wait=True)
+
+    def test_remove_tree_removes_nested_files_and_symlinks(self, tmp_path):
+        root = tmp_path / "out"
+        (root / "a" / "b").mkdir(parents=True)
+        (root / "a" / "b" / "f.json").write_text("{}")
+        (root / "link").symlink_to(tmp_path)
+        _remove_tree(root)
+        assert not root.exists()
+        assert tmp_path.exists()
+        _remove_tree(root)  # A missing directory is not an error.
 
     def test_given_output_dir_is_created_and_kept(self, mock_inferencex_run, tmp_path):
         out = tmp_path / "out"
@@ -415,7 +426,7 @@ class TestInferencexWorkload:
         w.start()
         with pytest.raises(BenchmarkResultMissing, match="no result file"):
             w._completion_fut.result(timeout=10.0)
-        assert not os.path.exists(w.output_dir)
+        assert not w.output_dir.exists()
         w.shutdown_executor(wait=True)
 
     def test_second_start_raises_when_already_running(self, mock_inferencex_run):
@@ -471,7 +482,7 @@ def expected_inferencex_command(name: str) -> list[str]:
         "--user",
         f"{os.getuid()}:{os.getgid()}",
         "-v",
-        f"{os.path.join(tempfile.gettempdir(), name)}:/results",
+        f"{Path(tempfile.gettempdir()) / name}:/results",
         "--name",
         name,
         "--label",
@@ -527,12 +538,13 @@ class TestInferencexCommand:
             output_dir="/host/out",
             benchmark_options={"result_dir": "/results/run1", "result_filename": "r.json"},
         )
-        assert workload._host_result_path() == "/host/out/run1/r.json"
+        assert workload._host_result_path() == Path("/host/out/run1/r.json")
 
-    def test_result_dir_outside_results_is_rejected(self):
+    @pytest.mark.parametrize("result_dir", ["/tmp", "..", "/results/../etc"])
+    def test_result_dir_outside_results_is_rejected(self, result_dir):
         # Only /results is mounted, so a file written anywhere else never reaches the host.
         with pytest.raises(ValueError, match="outside /results"):
-            InferencexWorkload(image_name=INFERENCEX_IMAGE, benchmark_options={"result_dir": "/tmp"})
+            InferencexWorkload(image_name=INFERENCEX_IMAGE, benchmark_options={"result_dir": result_dir})
 
     def test_default_command_matches_expected_argv(self):
         workload = InferencexWorkload(image_name=INFERENCEX_IMAGE, docker_exec_timeout=1200)

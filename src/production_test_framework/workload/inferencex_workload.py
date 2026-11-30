@@ -11,13 +11,12 @@ launches a server.
 
 import json
 import os
-import posixpath
 import re
-import shutil
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from production_test_framework.ssh import CommandResult
@@ -67,7 +66,7 @@ DEFAULT_BENCHMARK_OPTIONS: Mapping[str, Any] = {
 
 # The benchmark client image's results directory and working directory. The output directory is
 # bind-mounted here, and a relative ``result_dir`` resolves here.
-CONTAINER_WORKDIR = "/results"
+CONTAINER_WORKDIR = PurePosixPath("/results")
 
 # The image entrypoint's command that runs ``benchmark_serving`` with the flags unchanged.
 SERVING_COMMAND = "serving"
@@ -269,6 +268,23 @@ def benchmark_option_argv(options: Mapping[str, Any]) -> list[str]:
     return args
 
 
+def _remove_tree(root: Path) -> None:
+    """Remove *root* and everything in it; a missing *root* is not an error."""
+    if not root.exists():
+        return
+    for directory, subdirectories, files in root.walk(top_down=False):
+        for name in files:
+            (directory / name).unlink(missing_ok=True)
+        for name in subdirectories:
+            # walk() lists a symlink to a directory here without following it.
+            child = directory / name
+            if child.is_symlink():
+                child.unlink()
+            else:
+                child.rmdir()
+    root.rmdir()
+
+
 class InferencexWorkload(DockerContainerMixin, CommandWorkload):
     """
     Run InferenceX ``benchmark_serving`` in the InferenceX benchmark client image, on the same
@@ -316,12 +332,13 @@ class InferencexWorkload(DockerContainerMixin, CommandWorkload):
         self._benchmark_extra_args = benchmark_extra_args
         self._docker_exec_timeout = docker_exec_timeout
         self._keep_output = output_dir is not None
-        self._output_dir = os.path.abspath(
-            output_dir if output_dir is not None else os.path.join(tempfile.gettempdir(), self.container_name)
-        )
+        self._output_dir = (
+            Path(output_dir) if output_dir is not None else Path(tempfile.gettempdir()) / self.container_name
+        ).absolute()
 
         path = self._result_path()
-        if path is not None and posixpath.commonpath([path, CONTAINER_WORKDIR]) != CONTAINER_WORKDIR:
+        # pathlib keeps "..", so a path that climbs out of /results is rejected by its parts.
+        if path is not None and (".." in path.parts or not path.is_relative_to(CONTAINER_WORKDIR)):
             raise ValueError(
                 f"the result file {path} is outside {CONTAINER_WORKDIR}, the only directory that "
                 "reaches the host: give result_dir under it, or a relative one"
@@ -333,7 +350,7 @@ class InferencexWorkload(DockerContainerMixin, CommandWorkload):
         return dict(self._benchmark_options)
 
     @property
-    def output_dir(self) -> str:
+    def output_dir(self) -> Path:
         """The host directory mounted at the container's ``/results``."""
         return self._output_dir
 
@@ -345,7 +362,7 @@ class InferencexWorkload(DockerContainerMixin, CommandWorkload):
             *self._benchmark_extra_args,
         ]
 
-    def _result_path(self) -> str | None:
+    def _result_path(self) -> PurePosixPath | None:
         """
         Where ``--save-result`` will write in the container, or None when the caller turned it off.
 
@@ -357,16 +374,16 @@ class InferencexWorkload(DockerContainerMixin, CommandWorkload):
         filename = options.get("result_filename")
         if not filename:
             return None
-        directory = options.get("result_dir")
-        path = f"{directory}/{filename}" if directory else str(filename)
-        return posixpath.normpath(posixpath.join(CONTAINER_WORKDIR, path))
+        directory = options.get("result_dir") or ""
+        # Joining an absolute directory replaces CONTAINER_WORKDIR, as it does in the container.
+        return CONTAINER_WORKDIR / str(directory) / str(filename)
 
-    def _host_result_path(self) -> str | None:
+    def _host_result_path(self) -> Path | None:
         """Where the ``--save-result`` file appears on the host, or None when it is turned off."""
         path = self._result_path()
         if path is None:
             return None
-        return os.path.join(self._output_dir, posixpath.relpath(path, CONTAINER_WORKDIR))
+        return self._output_dir / path.relative_to(CONTAINER_WORKDIR)
 
     def build_command(self) -> list[str]:
         # --network host is what lets a host/port endpoint reach a server published on the
@@ -387,7 +404,7 @@ class InferencexWorkload(DockerContainerMixin, CommandWorkload):
         # Made here, not by Docker, so the directory belongs to this user and not to root.
         # benchmark_serving also requires the result directory to exist.
         path = self._host_result_path()
-        os.makedirs(self._output_dir if path is None else os.path.dirname(path), exist_ok=True)
+        (self._output_dir if path is None else path.parent).mkdir(parents=True, exist_ok=True)
         super().start()
 
     def parse_output(self, result: CommandResult) -> InferencexBenchmarkResult:
@@ -397,8 +414,7 @@ class InferencexWorkload(DockerContainerMixin, CommandWorkload):
                 "save_result or result_filename is turned off, so the run wrote no JSON result."
             )
         try:
-            with open(path, encoding="utf-8") as file:
-                payload = file.read()
+            payload = path.read_text(encoding="utf-8")
         except FileNotFoundError as exc:
             raise BenchmarkResultMissing(
                 f"the run wrote no result file at {path}. Did it fail before writing it? "
@@ -409,7 +425,7 @@ class InferencexWorkload(DockerContainerMixin, CommandWorkload):
     def _cleanup_after_run(self) -> None:
         super()._cleanup_after_run()
         if not self._keep_output:
-            shutil.rmtree(self._output_dir, ignore_errors=True)
+            _remove_tree(self._output_dir)
 
     def _empty_result(self) -> InferencexBenchmarkResult | None:
         return None
