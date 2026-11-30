@@ -12,6 +12,7 @@ launches a server.
 import json
 import os
 import re
+import shutil
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -268,23 +269,6 @@ def benchmark_option_argv(options: Mapping[str, Any]) -> list[str]:
     return args
 
 
-def _remove_tree(root: Path) -> None:
-    """Remove *root* and everything in it; a missing *root* is not an error."""
-    if not root.exists():
-        return
-    for directory, subdirectories, files in root.walk(top_down=False):
-        for name in files:
-            (directory / name).unlink(missing_ok=True)
-        for name in subdirectories:
-            # walk() lists a symlink to a directory here without following it.
-            child = directory / name
-            if child.is_symlink():
-                child.unlink()
-            else:
-                child.rmdir()
-    root.rmdir()
-
-
 class InferencexWorkload(DockerContainerMixin, CommandWorkload):
     """
     Run InferenceX ``benchmark_serving`` in the InferenceX benchmark client image, on the same
@@ -425,7 +409,7 @@ class InferencexWorkload(DockerContainerMixin, CommandWorkload):
     def _cleanup_after_run(self) -> None:
         super()._cleanup_after_run()
         if not self._keep_output:
-            _remove_tree(self._output_dir)
+            shutil.rmtree(self._output_dir, ignore_errors=True)
 
     def _empty_result(self) -> InferencexBenchmarkResult | None:
         return None

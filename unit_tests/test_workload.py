@@ -33,7 +33,6 @@ from production_test_framework.workload.inferencex_workload import (
     BenchmarkResultMissing,
     InferencexMode,
     InferencexWorkload,
-    _remove_tree,
     benchmark_option_argv,
     inferencex_options,
     parse_benchmark_result,
@@ -389,16 +388,6 @@ class TestInferencexWorkload:
         w._completion_fut.result(timeout=10.0)
         assert not w.output_dir.exists()
         w.shutdown_executor(wait=True)
-
-    def test_remove_tree_removes_nested_files_and_symlinks(self, tmp_path):
-        root = tmp_path / "out"
-        (root / "a" / "b").mkdir(parents=True)
-        (root / "a" / "b" / "f.json").write_text("{}")
-        (root / "link").symlink_to(tmp_path)
-        _remove_tree(root)
-        assert not root.exists()
-        assert tmp_path.exists()
-        _remove_tree(root)  # A missing directory is not an error.
 
     def test_given_output_dir_is_created_and_kept(self, mock_inferencex_run, tmp_path):
         out = tmp_path / "out"
