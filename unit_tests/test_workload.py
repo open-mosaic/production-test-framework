@@ -386,7 +386,67 @@ class TestInferencexWorkload:
         w = InferencexWorkload(image_name=INFERENCEX_IMAGE)
         w.start()
         w._completion_fut.result(timeout=10.0)
+        # The removal is a done callback, so wait for the worker thread to finish it.
+        w.shutdown_executor(wait=True)
         assert not w.output_dir.exists()
+
+    def test_each_run_gets_a_new_unguessable_temporary_dir(self, mock_inferencex_run):
+        w = InferencexWorkload(image_name=INFERENCEX_IMAGE, container_name="bench")
+        assert w.output_dir is None
+        w.start()
+        first = w.output_dir
+        w._completion_fut.result(timeout=10.0)
+        w.start()
+        second = w.output_dir
+        w._completion_fut.result(timeout=10.0)
+        w.shutdown_executor(wait=True)
+        assert first != second
+        assert first.name.startswith("bench-") and first.name != "bench"
+
+    def test_an_existing_dir_with_the_container_name_is_not_touched(self, mock_inferencex_run):
+        existing = Path(tempfile.gettempdir()) / "bench"
+        existing.mkdir(exist_ok=True)
+        (existing / "keep.txt").write_text("other data")
+        try:
+            w = InferencexWorkload(image_name=INFERENCEX_IMAGE, container_name="bench")
+            w.start()
+            w._completion_fut.result(timeout=10.0)
+            w.shutdown_executor(wait=True)
+            assert (existing / "keep.txt").read_text() == "other data"
+        finally:
+            (existing / "keep.txt").unlink()
+            existing.rmdir()
+
+    def test_an_earlier_run_cannot_remove_the_next_runs_dir(self, mock_inferencex_run):
+        release = threading.Event()
+
+        def slow_cancelled_run(cmd, *, cancel_event, **kwargs):
+            # Ends only after the second start(), as a stopped run can.
+            release.wait(timeout=10.0)
+            return CommandResult(returncode=-1, stdout="", stderr="cancelled")
+
+        mock_inferencex_run.side_effect = slow_cancelled_run
+        w = InferencexWorkload(image_name=INFERENCEX_IMAGE)
+        w.start()
+        first_fut = w._completion_fut
+        w.stop()
+        mock_inferencex_run.side_effect = fake_benchmark_run
+        w.start()
+        second = w.output_dir
+        release.set()
+        first_fut.exception(timeout=10.0)
+        result = w._completion_fut.result(timeout=10.0)
+        assert result.successful_requests == 512
+        w.shutdown_executor(wait=True)
+        assert not second.exists()
+
+    def test_an_earlier_result_in_a_kept_output_dir_is_not_returned(self, mock_inferencex_run, tmp_path):
+        (tmp_path / "inferencex-result.json").write_text(BENCHMARK_RESULT_JSON)
+        mock_inferencex_run.side_effect = lambda *_a, **_k: CommandResult(returncode=0, stdout="", stderr="")
+        w = InferencexWorkload(image_name=INFERENCEX_IMAGE, output_dir=tmp_path)
+        w.start()
+        with pytest.raises(BenchmarkResultMissing, match="no result file"):
+            w._completion_fut.result(timeout=10.0)
         w.shutdown_executor(wait=True)
 
     def test_given_output_dir_is_created_and_kept(self, mock_inferencex_run, tmp_path):
@@ -415,8 +475,8 @@ class TestInferencexWorkload:
         w.start()
         with pytest.raises(BenchmarkResultMissing, match="no result file"):
             w._completion_fut.result(timeout=10.0)
-        assert not w.output_dir.exists()
         w.shutdown_executor(wait=True)
+        assert not w.output_dir.exists()
 
     def test_second_start_raises_when_already_running(self, mock_inferencex_run):
         block = threading.Event()
@@ -442,6 +502,9 @@ class TestInferencexWorkload:
 
 
 INFERENCEX_IMAGE = "ghcr.io/thurttdd/inferencex-bench:0.1.0-rc.1"
+
+# A host path for tests that build the command without a run; nothing is created there.
+OUTPUT_DIR = "/host/out"
 
 
 def benchmark_argv(cmd: list[str]) -> list[str]:
@@ -471,7 +534,7 @@ def expected_inferencex_command(name: str) -> list[str]:
         "--user",
         f"{os.getuid()}:{os.getgid()}",
         "-v",
-        f"{Path(tempfile.gettempdir()) / name}:/results",
+        f"{OUTPUT_DIR}:/results",
         "--name",
         name,
         "--label",
@@ -501,7 +564,7 @@ class TestInferencexCommand:
 
     def test_image_runs_with_its_own_entrypoint(self):
         # No --entrypoint and no PYTHONPATH override: the image's entrypoint gets `serving`.
-        cmd = InferencexWorkload(image_name=INFERENCEX_IMAGE).build_command()
+        cmd = InferencexWorkload(image_name=INFERENCEX_IMAGE, output_dir=OUTPUT_DIR).build_command()
         assert "--entrypoint" not in cmd
         assert not any(arg.startswith("PYTHONPATH=") for arg in cmd)
         assert cmd[cmd.index(INFERENCEX_IMAGE) + 1] == "serving"
@@ -512,7 +575,7 @@ class TestInferencexCommand:
 
     def test_runs_as_the_calling_user(self):
         # So the files in the mounted directory belong to the user that reads them.
-        cmd = InferencexWorkload(image_name=INFERENCEX_IMAGE).build_command()
+        cmd = InferencexWorkload(image_name=INFERENCEX_IMAGE, output_dir=OUTPUT_DIR).build_command()
         assert cmd[cmd.index("--user") + 1] == f"{os.getuid()}:{os.getgid()}"
 
     def test_image_name_is_required(self):
@@ -529,23 +592,37 @@ class TestInferencexCommand:
         )
         assert workload._host_result_path() == Path("/host/out/run1/r.json")
 
+    @pytest.mark.parametrize("arg", ["--result-dir", "--result-filename", "--result-dir=/tmp"])
+    def test_result_path_flags_are_rejected_in_extra_args(self, arg):
+        # They would skip the /results check and move the file away from where it is read.
+        with pytest.raises(ValueError, match="not allowed in benchmark_extra_args"):
+            InferencexWorkload(image_name=INFERENCEX_IMAGE, benchmark_extra_args=(arg, "x"))
+
+    def test_command_needs_an_output_dir(self):
+        with pytest.raises(RuntimeError, match="no output directory"):
+            InferencexWorkload(image_name=INFERENCEX_IMAGE).build_command()
+
     @pytest.mark.parametrize("result_dir", ["/tmp", "..", "/results/../etc"])
     def test_result_dir_outside_results_is_rejected(self, result_dir):
         # Only /results is mounted, so a file written anywhere else never reaches the host.
         with pytest.raises(ValueError, match="outside /results"):
-            InferencexWorkload(image_name=INFERENCEX_IMAGE, benchmark_options={"result_dir": result_dir})
+            InferencexWorkload(
+                image_name=INFERENCEX_IMAGE, output_dir=OUTPUT_DIR, benchmark_options={"result_dir": result_dir}
+            )
 
     def test_default_command_matches_expected_argv(self):
-        workload = InferencexWorkload(image_name=INFERENCEX_IMAGE, docker_exec_timeout=1200)
+        workload = InferencexWorkload(image_name=INFERENCEX_IMAGE, output_dir=OUTPUT_DIR, docker_exec_timeout=1200)
         assert workload.build_command() == expected_inferencex_command(workload.container_name)
 
     def test_empty_options_emit_no_extra_flags(self):
-        workload = InferencexWorkload(image_name=INFERENCEX_IMAGE, benchmark_options={})
+        workload = InferencexWorkload(image_name=INFERENCEX_IMAGE, output_dir=OUTPUT_DIR, benchmark_options={})
         assert workload.build_command() == expected_inferencex_command(workload.container_name)
 
     def test_options_layer_over_the_defaults(self):
         cmd = benchmark_argv(
-            InferencexWorkload(image_name=INFERENCEX_IMAGE, benchmark_options={"model": "other/model"}).build_command()
+            InferencexWorkload(
+                image_name=INFERENCEX_IMAGE, output_dir=OUTPUT_DIR, benchmark_options={"model": "other/model"}
+            ).build_command()
         )
         assert cmd[cmd.index("--model") + 1] == "other/model"
         assert cmd.count("--model") == 1
@@ -557,6 +634,7 @@ class TestInferencexCommand:
         cmd = benchmark_argv(
             InferencexWorkload(
                 image_name=INFERENCEX_IMAGE,
+                output_dir=OUTPUT_DIR,
                 benchmark_options={"base_url": "http://frontend.svc:8000", "host": None, "port": None},
             ).build_command()
         )
@@ -565,7 +643,9 @@ class TestInferencexCommand:
         assert "--port" not in cmd
 
     def test_benchmark_options_property_reports_effective_options(self):
-        w = InferencexWorkload(image_name=INFERENCEX_IMAGE, benchmark_options={"num_prompts": 64})
+        w = InferencexWorkload(
+            image_name=INFERENCEX_IMAGE, output_dir=OUTPUT_DIR, benchmark_options={"num_prompts": 64}
+        )
         assert w.benchmark_options["num_prompts"] == 64
         assert w.benchmark_options["model"] == "Qwen/Qwen3-8B"
         # A copy, so mutating it cannot change what the workload will run.
@@ -574,20 +654,27 @@ class TestInferencexCommand:
 
     def test_defaults_constant_is_not_mutated_by_construction(self):
         before = dict(DEFAULT_BENCHMARK_OPTIONS)
-        InferencexWorkload(image_name=INFERENCEX_IMAGE, benchmark_options={"model": "other/model", "num_prompts": 8})
+        InferencexWorkload(
+            image_name=INFERENCEX_IMAGE,
+            output_dir=OUTPUT_DIR,
+            benchmark_options={"model": "other/model", "num_prompts": 8},
+        )
         assert dict(DEFAULT_BENCHMARK_OPTIONS) == before
 
     def test_container_name_defaults_to_a_unique_name(self):
         # Not a fixed name: a container an earlier run left behind would make this one fail
         # with "name already in use". Not anonymous either, or nothing could remove it.
-        first, second = InferencexWorkload(image_name=INFERENCEX_IMAGE), InferencexWorkload(image_name=INFERENCEX_IMAGE)
+        first, second = (
+            InferencexWorkload(image_name=INFERENCEX_IMAGE, output_dir=OUTPUT_DIR),
+            InferencexWorkload(image_name=INFERENCEX_IMAGE, output_dir=OUTPUT_DIR),
+        )
         assert first.container_name != second.container_name
         assert first.container_name.startswith("inferencex-")
         cmd = first.build_command()
         assert cmd[cmd.index("--name") + 1] == first.container_name
 
     def test_explicit_container_name_is_used_verbatim(self):
-        workload = InferencexWorkload(image_name=INFERENCEX_IMAGE, container_name="mine")
+        workload = InferencexWorkload(image_name=INFERENCEX_IMAGE, output_dir=OUTPUT_DIR, container_name="mine")
         assert workload.container_name == "mine"
         cmd = workload.build_command()
         assert cmd[cmd.index("--name") + 1] == "mine"
@@ -595,13 +682,14 @@ class TestInferencexCommand:
     def test_container_is_labelled_for_orphan_sweeps(self):
         # Lets a caller find containers this framework started without knowing their names:
         # docker ps -aq --filter label=production-test-framework.workload
-        workload = InferencexWorkload(image_name=INFERENCEX_IMAGE)
+        workload = InferencexWorkload(image_name=INFERENCEX_IMAGE, output_dir=OUTPUT_DIR)
         cmd = workload.build_command()
         assert cmd[cmd.index("--label") + 1] == f"{CONTAINER_LABEL}={workload.container_name}"
 
     def test_env_and_docker_extra_args_precede_the_image(self):
         cmd = InferencexWorkload(
             image_name=INFERENCEX_IMAGE,
+            output_dir=OUTPUT_DIR,
             env={"HF_TOKEN": "secret"},
             docker_extra_args=("-v", "/tmp/out:/out"),
         ).build_command()
@@ -617,6 +705,7 @@ class TestInferencexCommand:
         cmd = benchmark_argv(
             InferencexWorkload(
                 image_name=INFERENCEX_IMAGE,
+                output_dir=OUTPUT_DIR,
                 benchmark_options={"num_prompts": 64},
                 benchmark_extra_args=("--num-prompts", "128"),
             ).build_command()

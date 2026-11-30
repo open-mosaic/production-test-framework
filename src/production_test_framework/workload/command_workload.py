@@ -95,15 +95,12 @@ class CommandWorkload(Workload):
             env=self.command_env(),
         )
         self._command_result = result
-        try:
-            if not result.success:
-                if self._cancel_event.is_set():
-                    raise WorkloadCancelled()
-                raise RuntimeError(self._failure_detail(result))
-            # Before cleanup, so a workload can read output that cleanup removes.
-            return self.parse_output(result)
-        finally:
-            self._safe_cleanup()
+        self._safe_cleanup()
+        if not result.success:
+            if self._cancel_event.is_set():
+                raise WorkloadCancelled()
+            raise RuntimeError(self._failure_detail(result))
+        return self.parse_output(result)
 
     def _failure_detail(self, result) -> str:
         """

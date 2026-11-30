@@ -23,6 +23,7 @@ from typing import Any
 from production_test_framework.ssh import CommandResult
 from production_test_framework.workload.command_workload import CommandWorkload, WorkloadCancelled
 from production_test_framework.workload.docker_mixin import DockerContainerMixin
+from production_test_framework.workload.workload import WorkloadStatus
 
 __all__ = [
     "CONTAINER_WORKDIR",
@@ -47,7 +48,7 @@ class BenchmarkResultMissing(RuntimeError):
     """Raised when a run wrote no usable JSON result."""
 
 
-# Applied under whatever the caller passes, so a bare InferencexWorkload() still targets the
+# Applied under whatever the caller passes, so a workload given only its image still targets the
 # usual single-node vLLM stack. This is data, not logic -- the class attaches no meaning to
 # these keys, and a caller can override any of them or drop one entirely by passing None.
 #
@@ -71,6 +72,10 @@ CONTAINER_WORKDIR = PurePosixPath("/results")
 
 # The image entrypoint's command that runs ``benchmark_serving`` with the flags unchanged.
 SERVING_COMMAND = "serving"
+
+# Flags that set where the result is written. They come only from benchmark_options, where the
+# workload can check them, and never from benchmark_extra_args.
+_RESULT_PATH_FLAGS = ("--result-dir", "--result-filename")
 
 
 class InferencexMode(StrEnum):
@@ -280,9 +285,10 @@ class InferencexWorkload(DockerContainerMixin, CommandWorkload):
 
     A host directory is bind-mounted at the image's ``/results``, and the run reads the
     ``--save-result`` file from it. Give *output_dir* to keep the output, for example the
-    ``--save-detailed`` data: the directory is created when missing and is not removed. Without
-    it, each run uses a temporary directory that is removed when the run ends. The container runs
-    as the user that runs this process, so that user owns the files.
+    ``--save-detailed`` data: the directory is created when missing and is not removed, and a
+    result file from an earlier run is deleted before the next run. Without it, each run gets a
+    new temporary directory that is removed when that run ends. The container runs as the user
+    that runs this process, so that user owns the files.
 
     The directory is a host path, so the Docker daemon must run on this machine.
     """
@@ -315,10 +321,16 @@ class InferencexWorkload(DockerContainerMixin, CommandWorkload):
         self._benchmark_options = {**DEFAULT_BENCHMARK_OPTIONS, **(benchmark_options or {})}
         self._benchmark_extra_args = benchmark_extra_args
         self._docker_exec_timeout = docker_exec_timeout
-        self._keep_output = output_dir is not None
-        self._output_dir = (
-            Path(output_dir) if output_dir is not None else Path(tempfile.gettempdir()) / self.container_name
-        ).absolute()
+        self._given_output_dir = Path(output_dir).absolute() if output_dir is not None else None
+        # Set by start() for each run when no output_dir was given.
+        self._output_dir = self._given_output_dir
+
+        for arg in benchmark_extra_args:
+            if arg.split("=", 1)[0] in _RESULT_PATH_FLAGS:
+                raise ValueError(
+                    f"{arg} is not allowed in benchmark_extra_args: set result_dir and "
+                    "result_filename in benchmark_options, so the workload can find the result"
+                )
 
         path = self._result_path()
         # pathlib keeps "..", so a path that climbs out of /results is rejected by its parts.
@@ -334,8 +346,12 @@ class InferencexWorkload(DockerContainerMixin, CommandWorkload):
         return dict(self._benchmark_options)
 
     @property
-    def output_dir(self) -> Path:
-        """The host directory mounted at the container's ``/results``."""
+    def output_dir(self) -> Path | None:
+        """
+        The host directory mounted at the container's ``/results``.
+
+        None before the first run when no *output_dir* was given.
+        """
         return self._output_dir
 
     def _benchmark_inner_argv(self) -> list[str]:
@@ -365,11 +381,13 @@ class InferencexWorkload(DockerContainerMixin, CommandWorkload):
     def _host_result_path(self) -> Path | None:
         """Where the ``--save-result`` file appears on the host, or None when it is turned off."""
         path = self._result_path()
-        if path is None:
+        if path is None or self._output_dir is None:
             return None
         return self._output_dir / path.relative_to(CONTAINER_WORKDIR)
 
     def build_command(self) -> list[str]:
+        if self._output_dir is None:
+            raise RuntimeError("no output directory yet: give output_dir, or call start()")
         # --network host is what lets a host/port endpoint reach a server published on the
         # host; everything else about the docker invocation is the base class's.
         return [
@@ -385,11 +403,27 @@ class InferencexWorkload(DockerContainerMixin, CommandWorkload):
         ]
 
     def start(self):
+        if self.status == WorkloadStatus.RUNNING:
+            # Before any change to the output directory, which the running run still uses.
+            raise RuntimeError(f"{self.workload_name} workload already running")
+        if self._given_output_dir is None:
+            # A new directory for each run: its name cannot be guessed, it cannot already hold
+            # other data, and an earlier run's cleanup cannot remove it.
+            run_dir = Path(tempfile.mkdtemp(prefix=f"{self.container_name}-"))
+            self._output_dir = run_dir
+        else:
+            run_dir = None
         # Made here, not by Docker, so the directory belongs to this user and not to root.
         # benchmark_serving also requires the result directory to exist.
         path = self._host_result_path()
         (self._output_dir if path is None else path.parent).mkdir(parents=True, exist_ok=True)
+        if path is not None:
+            # So a run that writes no result cannot return the result of an earlier run.
+            path.unlink(missing_ok=True)
         super().start()
+        if run_dir is not None:
+            # Tied to this run's future, so the directory goes when this run ends, and only then.
+            self._completion_fut.add_done_callback(lambda _fut: shutil.rmtree(run_dir, ignore_errors=True))
 
     def parse_output(self, result: CommandResult) -> InferencexBenchmarkResult:
         path = self._host_result_path()
@@ -405,11 +439,6 @@ class InferencexWorkload(DockerContainerMixin, CommandWorkload):
                 "The full output is on the workload's command_result."
             ) from exc
         return parse_benchmark_result(payload, raw_output=result.stdout)
-
-    def _cleanup_after_run(self) -> None:
-        super()._cleanup_after_run()
-        if not self._keep_output:
-            shutil.rmtree(self._output_dir, ignore_errors=True)
 
     def _empty_result(self) -> InferencexBenchmarkResult | None:
         return None
