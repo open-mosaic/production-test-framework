@@ -29,6 +29,7 @@ __all__ = [
     "CONTAINER_WORKDIR",
     "DEFAULT_AGENTIC_OPTIONS",
     "DEFAULT_BENCHMARK_OPTIONS",
+    "DEFAULT_IMAGE_NAME",
     "DEFAULT_INFERENCEX_MODE",
     "BenchmarkCancelled",
     "BenchmarkResultMissing",
@@ -72,6 +73,8 @@ CONTAINER_WORKDIR = PurePosixPath("/results")
 
 # The image entrypoint's command that runs ``benchmark_serving`` with the flags unchanged.
 SERVING_COMMAND = "serving"
+
+DEFAULT_IMAGE_NAME = "ghcr.io/thurttdd/inferencex-bench:0.1.0-rc.1"
 
 # Flags that set where the result is written. They come only from these benchmark_options keys,
 # where the workload can check them: never from benchmark_extra_args, or from another spelling
@@ -281,9 +284,9 @@ class InferencexWorkload(DockerContainerMixin, CommandWorkload):
     Run InferenceX ``benchmark_serving`` in the InferenceX benchmark client image, on the same
     host (requires ``docker`` on PATH).
 
-    The image runs as built: its entrypoint gets ``serving`` and the benchmark flags. The image
-    must be an InferenceX benchmark client image (``inferencex-bench``), so a test must give the
-    image it runs as *image_name*.
+    The image runs as built: its entrypoint gets ``serving`` and the benchmark flags. It is
+    :data:`DEFAULT_IMAGE_NAME` unless *image_name* names another InferenceX benchmark client image
+    (``inferencex-bench``).
 
     A host directory is bind-mounted at the image's ``/results``, and the run reads the
     ``--save-result`` file from it. Give *output_dir* to keep the output, for example the
@@ -301,7 +304,7 @@ class InferencexWorkload(DockerContainerMixin, CommandWorkload):
     def __init__(
         self,
         *,
-        image_name: str,
+        image_name: str = DEFAULT_IMAGE_NAME,
         container_name: str | None = None,
         output_dir: str | os.PathLike[str] | None = None,
         benchmark_options: Mapping[str, Any] | None = None,

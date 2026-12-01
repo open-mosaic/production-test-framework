@@ -86,6 +86,8 @@ Importable API under `production_test_framework`:
 | `loadgen` | `LocustMetricsUser`, `LocustTestConfig`, `run_locust_test` |
 | `utils` | `wait_for` (generic polling) |
 
+`InferencexWorkload` runs the InferenceX benchmark client image `DEFAULT_IMAGE_NAME` unless `image_name` names another one.
+
 ### Checking environment variables
 
 `env_vars.EnvironmentCheck` selects the declarations that apply to a set of targets,

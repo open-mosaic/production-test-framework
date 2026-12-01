@@ -30,6 +30,7 @@ from production_test_framework.workload.docker_mixin import DockerContainerMixin
 from production_test_framework.workload.inferencex_workload import (
     DEFAULT_AGENTIC_OPTIONS,
     DEFAULT_BENCHMARK_OPTIONS,
+    DEFAULT_IMAGE_NAME,
     BenchmarkResultMissing,
     InferencexMode,
     InferencexWorkload,
@@ -580,9 +581,16 @@ class TestInferencexCommand:
         cmd = InferencexWorkload(image_name=INFERENCEX_IMAGE, output_dir=OUTPUT_DIR).build_command()
         assert cmd[cmd.index("--user") + 1] == f"{os.getuid()}:{os.getgid()}"
 
-    def test_image_name_is_required(self):
-        with pytest.raises(TypeError):
-            InferencexWorkload()  # type: ignore[call-arg]
+    def test_default_image_runs_when_none_is_given(self):
+        cmd = InferencexWorkload(output_dir=OUTPUT_DIR).build_command()
+        assert cmd[cmd.index(DEFAULT_IMAGE_NAME) + 1] == "serving"
+
+    def test_given_image_replaces_the_default(self):
+        cmd = InferencexWorkload(image_name="registry.test/bench:9", output_dir=OUTPUT_DIR).build_command()
+        assert cmd[cmd.index("registry.test/bench:9") + 1] == "serving"
+        assert DEFAULT_IMAGE_NAME not in cmd
+
+    def test_empty_image_name_is_rejected(self):
         with pytest.raises(ValueError, match="image_name"):
             InferencexWorkload(image_name="")
 
