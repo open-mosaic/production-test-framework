@@ -322,8 +322,10 @@ class TestAgentxEconomicsReport:
         reporter = Reporter(tmp_path / "r.html", fmt=ReportFormat.HTML)
         reporter.start_test("t.py::a")
         inputs = resolve_economics("rtx-pro-2000-blackwell", "Qwen/Qwen3-8B")
-        report_agentx._report_agentx_economics_tables(reporter, SCORED, inputs)
-        report_agentx._report_agentx_economics_figures(reporter, SCORED, inputs, [("earlier", SCORED)], "baseline")
+        report_agentx._report_agentx_economics_tables(reporter, "AgentX", SCORED, inputs)
+        report_agentx._report_agentx_economics_figures(
+            reporter, "AgentX", SCORED, inputs, [("earlier", SCORED)], "baseline"
+        )
         reporter.flush()
         html = reporter.path.read_text()
 

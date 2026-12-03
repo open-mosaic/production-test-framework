@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
 # Copyright (c) 2026 Delos Data, Inc.
 """
-Report an AgentX run: the options it ran with, every metric it produced, and its plots.
+Report an AgentX run, or a GDPx run, which is run the same way: the options it ran with, every
+metric it produced, and its plots, titled with the workload's name.
 """
 
 import base64
@@ -38,7 +39,7 @@ __all__ = [
 STAT_COLUMNS = ("mean", "p50", "p75", "p90", "p95", "std")
 
 AIPERF_METRICS_TITLE = "aiperf metrics"
-ECONOMICS_TITLE = "AgentX economics"
+ECONOMICS_TITLE = "{name} economics"
 
 AIPERF_STAT_COLUMNS = ("avg", "p50", "p90", "p95", "p99", "min", "max", "std")
 
@@ -235,7 +236,7 @@ def report_agentx_configuration(
     reporter.table(
         ["option", "value", "aiperf flag"],
         rows,
-        title="Workload configuration -- AgentX",
+        title=f"Workload configuration -- {workload.workload_name}",
         left={2},
     )
     harness = workload.harness
@@ -246,12 +247,12 @@ def report_agentx_configuration(
             ["InferenceX scoring commit", harness.inferencex_ref],
             *(extra_rows or []),
         ],
-        title="AgentX harness",
+        title=f"{workload.workload_name} harness",
         left={1},
     )
 
 
-def _report_agentx_tables(reporter, result: AgentxResult, runtime: float) -> None:
+def _report_agentx_tables(reporter, name: str, result: AgentxResult, runtime: float) -> None:
     dataset = result.dataset
     reporter.table(
         ["measure", "value", "unit"],
@@ -261,7 +262,7 @@ def _report_agentx_tables(reporter, result: AgentxResult, runtime: float) -> Non
             ["aiperf version", format_cell(result.aiperf_version), ""],
             ["wall time (incl. dataset load and warmup)", format_duration(runtime), ""],
         ],
-        title="Workload result -- AgentX",
+        title=f"Workload result -- {name}",
         left={2},
     )
 
@@ -271,13 +272,13 @@ def _report_agentx_tables(reporter, result: AgentxResult, runtime: float) -> Non
         reporter.table(
             headers,
             agentx_stat_rows(latency_in_ms(latency), LATENCY_UNITS),
-            title="AgentX latency and interactivity",
+            title=f"{name} latency and interactivity",
             left={1},
         )
     if tokens := _get(scored, "request_metrics", "tokens"):
-        reporter.table(headers, agentx_token_rows(tokens), title="AgentX tokens per request", left={1})
+        reporter.table(headers, agentx_token_rows(tokens), title=f"{name} tokens per request", left={1})
     if server := scored.get("server_metrics"):
-        reporter.table(["metric", "value"], flattened_rows(server), title="AgentX server metrics", left={1})
+        reporter.table(["metric", "value"], flattened_rows(server), title=f"{name} server metrics", left={1})
 
     reporter.table(
         ["metric", "unit", *AIPERF_STAT_COLUMNS],
@@ -305,7 +306,7 @@ def _report_agentx_tables(reporter, result: AgentxResult, runtime: float) -> Non
         reporter.note(f"InferenceX scoring warning: {warning}")
     for problem in (result.exit_error, result.scoring_error, result.plot_error):
         if problem:
-            reporter.output(problem, title="AgentX problem")
+            reporter.output(problem, title=f"{name} problem")
 
 
 #: Short y-axis titles for the economics charts; the full name is in each panel's caption.
@@ -387,11 +388,11 @@ def agentx_economics_input_rows(inputs: EconomicsInputs) -> list[list[str]]:
     return rows
 
 
-def _report_agentx_economics_tables(reporter, scored: Mapping[str, Any], inputs: EconomicsInputs) -> None:
+def _report_agentx_economics_tables(reporter, name: str, scored: Mapping[str, Any], inputs: EconomicsInputs) -> None:
     reporter.table(
         ["input", "value", "unit", "source"],
         agentx_economics_input_rows(inputs),
-        title="AgentX economics inputs",
+        title=f"{name} economics inputs",
         left={1, 2, 3},
     )
     y, x = agentx_economics(scored, inputs)
@@ -399,11 +400,12 @@ def _report_agentx_economics_tables(reporter, scored: Mapping[str, Any], inputs:
     rows += [
         [f"{label} ({DEFAULT_PERCENTILE})", format_cell(x[key], unit), unit] for key, label, unit, _ in X_AXIS_METRICS
     ]
-    reporter.table(["metric", "value", "unit"], rows, title=ECONOMICS_TITLE, left={2})
+    reporter.table(["metric", "value", "unit"], rows, title=ECONOMICS_TITLE.format(name=name), left={2})
 
 
 def _report_agentx_economics_figures(
     reporter,
+    name: str,
     scored: Mapping[str, Any],
     inputs: EconomicsInputs,
     history: Sequence[tuple[str, Mapping[str, Any]]],
@@ -425,20 +427,20 @@ def _report_agentx_economics_figures(
         ]
         reporter.figure(
             scatter_figure(panels, ("this run", "earlier runs of this profile"), formatter=_axis_value),
-            title=f"{label} -- AgentX",
-            data_tables=(ECONOMICS_TITLE,),
+            title=f"{label} -- {name}",
+            data_tables=(ECONOMICS_TITLE.format(name=name),),
         )
 
 
-def _report_agentx_figures(reporter, result: AgentxResult) -> None:
+def _report_agentx_figures(reporter, name: str, result: AgentxResult) -> None:
     reporter.figure(
         agentx_latency_figure(result.aggregate),
-        title="Latency distribution -- AgentX",
+        title=f"Latency distribution -- {name}",
         data_tables=(AIPERF_METRICS_TITLE,),
     )
     if plots := [figure for path in result.plots if (figure := png_figure(path))]:
         full_width = "<div class='charts' style='grid-template-columns:1fr'>"
-        reporter.figure(f"{full_width}{''.join(plots)}</div>", title="aiperf plots -- AgentX")
+        reporter.figure(f"{full_width}{''.join(plots)}</div>", title=f"aiperf plots -- {name}")
 
 
 def report_agentx_result(
@@ -457,18 +459,19 @@ def report_agentx_result(
     with one point per *history* run, ``(label, scored aggregate)``, besides this one, labelled
     *run_label*.
     """
+    name = workload.workload_name
     match result.result:
         case AgentxResult() as agentx:
-            reporter.note(f"AgentX artifacts: {display_path(agentx.run_dir)}")
-            _report_agentx_tables(reporter, agentx, result.runtime)
+            reporter.note(f"{name} artifacts: {display_path(agentx.run_dir)}")
+            _report_agentx_tables(reporter, name, agentx, result.runtime)
             report_power(reporter, power)
             if economics is not None and agentx.scored:
-                _report_agentx_economics_tables(reporter, agentx.scored, economics)
-            _report_agentx_figures(reporter, agentx)
+                _report_agentx_economics_tables(reporter, name, agentx.scored, economics)
+            _report_agentx_figures(reporter, name, agentx)
             if economics is not None and agentx.scored:
-                _report_agentx_economics_figures(reporter, agentx.scored, economics, history, run_label)
+                _report_agentx_economics_figures(reporter, name, agentx.scored, economics, history, run_label)
         case str() as text:
-            reporter.output(text, title=f"Workload output -- AgentX ({result.status.value})")
+            reporter.output(text, title=f"Workload output -- {name} ({result.status.value})")
             reporter.note(f"Full aiperf log: {display_path(workload.log_path)}")
         case None:
-            reporter.note("Workload result -- AgentX: no result (stopped before aiperf finished)")
+            reporter.note(f"Workload result -- {name}: no result (stopped before aiperf finished)")
