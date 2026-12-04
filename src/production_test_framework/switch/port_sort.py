@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
 # Copyright (c) 2025 Delos Data, Inc.
 
+from collections.abc import Callable, Iterable
+
 from production_test_framework.switch.models import Port
-from production_test_framework.switch.portname import NO_SUBPORT, parse, parse_cisco
+from production_test_framework.switch.portname import NO_SUBPORT, notation_parser, parse, parse_cisco
 
 
 def port_id_sort_key(port_id: str) -> tuple[str, int, int, int]:
@@ -28,6 +30,12 @@ def cisco_port_id_sort_key(port_id: str) -> tuple[str, int, int, int]:
     if name is None:
         return (port_id, 0, 0, NO_SUBPORT)
     return name.sort_key
+
+
+def notation_sort_key(port_ids: Iterable[str]) -> Callable[[str], tuple[str, int, int, int]]:
+    """The sort key for a switch whose vendor is not known up front, from all its port names
+    (see notation_parser)."""
+    return cisco_port_id_sort_key if notation_parser(port_ids) is parse_cisco else port_id_sort_key
 
 
 def sort_ports(ports: list[Port]) -> list[Port]:

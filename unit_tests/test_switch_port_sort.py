@@ -2,7 +2,7 @@
 # Copyright (c) 2025 Delos Data, Inc.
 
 from production_test_framework.switch.models import Port
-from production_test_framework.switch.port_sort import port_id_sort_key, sort_ports
+from production_test_framework.switch.port_sort import notation_sort_key, port_id_sort_key, sort_ports
 
 
 def test_port_id_sort_key_numeric_suffix():
@@ -52,3 +52,19 @@ def test_format_ports_table_row_order():
     swp6 = text.index("swp6")
     swp59 = text.index("swp59")
     assert swp1 < swp6 < swp59
+
+
+def test_notation_sort_key_reads_nxos_names_as_slot_port():
+    names = ["Ethernet2/1", "Ethernet1/10", "Ethernet1/2"]
+    assert sorted(names, key=notation_sort_key(names)) == ["Ethernet1/2", "Ethernet1/10", "Ethernet2/1"]
+
+
+def test_notation_sort_key_orders_eos_names_as_the_arista_driver_does():
+    names = ["Ethernet33", "Ethernet2/1", "Ethernet1/1", "Ethernet1/2"]
+    assert sorted(names, key=notation_sort_key(names)) == sorted(names, key=port_id_sort_key)
+    assert sorted(names, key=notation_sort_key(names)) == ["Ethernet1/1", "Ethernet1/2", "Ethernet2/1", "Ethernet33"]
+
+
+def test_notation_sort_key_for_cumulus_names():
+    names = ["swp10", "swp2", "swp1s1", "swp1"]
+    assert sorted(names, key=notation_sort_key(names)) == ["swp1", "swp1s1", "swp2", "swp10"]

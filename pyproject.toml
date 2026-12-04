@@ -22,6 +22,7 @@ dependencies = [
     "pyeapi>=1.0.4",
     "pyyaml>=6.0",
     "dpkt>=1.9.8",
+    "pygnmi>=0.8.15",
 ]
 
 [project.optional-dependencies]

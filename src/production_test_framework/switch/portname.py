@@ -130,6 +130,14 @@ def parse_cisco(interface_name: str) -> InterfaceName | None:
     )
 
 
+def notation_parser(interface_names: Iterable[str]) -> Callable[[str], InterfaceName | None]:
+    """The parser for a switch whose vendor is not known up front, chosen from all the names it
+    reports: parse_cisco when every Ethernet name is in NX-OS slot/port notation, else parse. One
+    name can't tell: an EOS switch also writes "Ethernet1/1", but only EOS mixes in "Ethernet33"."""
+    ethernet = [name.strip() for name in interface_names if name.strip().startswith("Eth")]
+    return parse_cisco if ethernet and all(_CISCO_PATTERN.match(name) for name in ethernet) else parse
+
+
 class PortNameResolver:
     """A bidirectional port ID <-> interface name mapping.
 

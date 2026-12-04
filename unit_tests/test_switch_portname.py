@@ -10,7 +10,7 @@ the IDs they are given, and what does and does not count as a breakout.
 
 import pytest
 
-from production_test_framework.switch.portname import NO_SUBPORT, PortNameResolver, parse, parse_cisco
+from production_test_framework.switch.portname import NO_SUBPORT, PortNameResolver, notation_parser, parse, parse_cisco
 
 
 @pytest.mark.parametrize(
@@ -264,3 +264,23 @@ def test_learn_cisco_breakout_shifts_later_ports() -> None:
     port_names.learn(["Ethernet1/1/1", "Ethernet1/1/2", "Ethernet1/2"])
     assert port_names.mapping() == "1=Ethernet1/1/1 2=Ethernet1/1/2 3=Ethernet1/2"
     assert port_names.has_breakout
+
+
+@pytest.mark.parametrize(
+    ("interface_names", "parser"),
+    [
+        (["Ethernet1/1", "Ethernet1/49/2", "Eth1/2", "mgmt0"], parse_cisco),
+        (["Ethernet1/1", "Ethernet32/1", "Ethernet33", "Management1"], parse),
+        (["swp1", "swp2s0"], parse),
+        ([], parse),
+    ],
+)
+def test_notation_parser(interface_names: list[str], parser: object) -> None:
+    assert notation_parser(interface_names) is parser
+
+
+def test_notation_parser_keeps_eos_port_ids() -> None:
+    names = ["Ethernet1/1", "Ethernet1/2", "Ethernet2/1", "Ethernet33"]
+    resolver = PortNameResolver(parser=notation_parser(names))
+    resolver.learn(names)
+    assert [resolver.port_id(name) for name in names] == [1, 2, 3, 4]
