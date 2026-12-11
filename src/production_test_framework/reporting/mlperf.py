@@ -5,11 +5,19 @@
 from typing import Any
 
 from ..agentx.power import PowerSummary
-from ..workload.mlperf_workload import INFERENCE_REF, LOADGEN_VERSION, MLPERF_ROUND, MlperfResult, MlperfWorkload
+from ..workload.mlperf_workload import (
+    INFERENCE_REF,
+    LOADGEN_VERSION,
+    MLPERF_ROUND,
+    MlperfResult,
+    MlperfWorkload,
+    sut_timing,
+)
 from ..workload.workload import WorkloadResult
 from .environment import benchmark_option_rows, display_path
 from .formatting import convert_time, format_cell, format_number
 from .power import report_power
+from .token_efficiency import report_token_efficiency
 
 __all__ = ["report_mlperf_configuration", "report_mlperf_result"]
 
@@ -32,6 +40,16 @@ HEADLINE = (
     ("performance constraints met", "result_perf_constraints_met", ""),
     ("early stopping met", "early_stopping_met", ""),
     ("LoadGen errors", "num_errors", "errors"),
+)
+
+
+#: What a LoadGen result shows in accuracy mode, where LoadGen times nothing.
+NOT_TIMED = "accuracy run (not timed by LoadGen)"
+
+SUT_TIMING_NOTE = (
+    "LoadGen does not time an accuracy run. Samples and tokens per second and latency are the SUT's "
+    "own (sample_times.json): from LoadGen issuing the first sample to the last answer, and each "
+    "sample's latency from its issue to its answer. Rows marked not timed have no SUT equivalent."
 )
 
 
@@ -76,15 +94,26 @@ def report_mlperf_configuration(reporter, workload: MlperfWorkload, extra_rows: 
 
 
 def _report_tables(reporter, workload: MlperfWorkload, result: MlperfResult, check_accuracy: bool) -> None:
+    accuracy = result.mode == "accuracy"
+    missing = NOT_TIMED if accuracy else "-"
+    timed = {**sut_timing(result.sample_times.values()), **result.detail} if accuracy else result.detail
+
+    def headline(name: str, key: str, unit: str) -> list[str]:
+        if timed.get(key) is None:
+            return [name, missing, unit if missing == "-" else ""]
+        return [name, _cell(timed[key], unit), unit]
+
     rows = [
-        ["result", result.validity or "-", ""],
-        ["invalid reason", result.invalid_reason if result.validity == "INVALID" else "-", ""],
+        ["result", result.validity or missing, ""],
+        ["invalid reason", result.invalid_reason if result.validity == "INVALID" else missing, ""],
         ["requests sent", _cell(result.requests), "requests"],
         ["requests failed", _cell(result.errors), "requests"],
         ["output tokens", _cell(result.sut_stats.get("output_tokens")), "tokens"],
-        *[[name, _cell(result.detail.get(key), unit), unit] for name, key, unit in HEADLINE],
+        *[headline(*entry) for entry in HEADLINE],
     ]
     reporter.table(["measure", "value", "unit"], rows, title="Workload result -- MLPerf", left={2})
+    if accuracy and result.sample_times:
+        reporter.note(SUT_TIMING_NOTE)
     loadgen = [[key, _cell(value)] for key, value in sorted(result.detail.items()) if key.startswith("result_")]
     if loadgen:
         reporter.table(["LoadGen key", "value"], loadgen, title="LoadGen results", left={1})
@@ -108,12 +137,16 @@ def report_mlperf_result(
     power: PowerSummary | None,
     check_accuracy: bool,
 ) -> None:
-    """Write *result* into *reporter*: LoadGen's result, the accuracy scores, the power, and LoadGen's summary."""
+    """
+    Write *result* into *reporter*: LoadGen's result, the accuracy scores, the power, the token
+    efficiency of graded answers, and LoadGen's summary.
+    """
     match result.result:
         case MlperfResult() as mlperf:
             reporter.note(f"MLPerf artifacts: {display_path(mlperf.run_dir)}")
             _report_tables(reporter, workload, mlperf, check_accuracy)
             report_power(reporter, power)
+            report_token_efficiency(reporter, mlperf.answers, power)
             reporter.output(mlperf.summary, title="LoadGen summary (mlperf_log_summary.txt)")
         case str() as text:
             reporter.output(text, title=f"Workload output -- MLPerf ({result.status.value})")

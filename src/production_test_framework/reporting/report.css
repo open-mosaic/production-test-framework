@@ -41,6 +41,7 @@ table { border-collapse:collapse; width:100%; background:var(--panel); }
 th, td { padding:.4rem .6rem; border-bottom:1px solid var(--rule); text-align:left; white-space:nowrap; }
 th { font-size:.78rem; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); font-weight:600; }
 td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
+td.tip { text-decoration:underline dotted var(--muted); text-underline-offset:3px; cursor:help; }
 td.ok { color:var(--ok); background:var(--ok-bg); font-weight:600; }
 td.warn { color:var(--warn); background:var(--warn-bg); font-weight:600; }
 td.bad { color:var(--bad); background:var(--bad-bg); font-weight:600; }

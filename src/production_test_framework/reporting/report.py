@@ -262,12 +262,14 @@ class Reporter:
         left: set[int] | None = None,
         status_column: int | None = None,
         status_classes: Mapping[str, str] | None = None,
+        tips: list[list[str]] | None = None,
     ) -> None:
         """
         Add one table. Cells must already be strings -- use the ``format_*`` helpers.
 
         *status_column* is coloured by its text: pytest's outcomes are known already, and
         *status_classes* maps any other status this table uses to ``ok``, ``warn`` or ``bad``.
+        *tips*, shaped like *rows*, is each cell's hover text in the HTML report; "" for none.
         """
         built = Table(
             headers=headers,
@@ -276,6 +278,7 @@ class Reporter:
             left=left or set(),
             status_column=status_column,
             status_classes=status_classes or {},
+            tips=tips,
         )
         if not self.writes_file:
             if title:

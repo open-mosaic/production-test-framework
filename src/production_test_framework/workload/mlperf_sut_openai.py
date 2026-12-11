@@ -12,6 +12,9 @@ as the benchmark's prompt in messages, for the server to apply the served model'
 Runs in the MLPerf harness venv (mlcommons-loadgen, aiohttp, pandas), not the test's own.
 Offline sends every sample at once, at most --max-concurrency in flight; Server and SingleStream
 stream each response and report its first token to LoadGen, for TTFT and TPOT.
+
+Each sample's times, in seconds from the SUT's start, go to sample_times.json: when LoadGen
+issued it, when it was sent, its first token (streamed scenarios only) and when it finished.
 """
 
 import argparse
@@ -20,6 +23,7 @@ import asyncio
 import json
 import re
 import threading
+import time
 from pathlib import Path
 
 import aiohttp
@@ -69,6 +73,9 @@ CHAT_MESSAGES = {
 #: Kept in sut_stats.json, for the test to report why requests failed.
 MAX_RECORDED_ERRORS = 10
 
+#: The fields of each row of sample_times.json.
+SAMPLE_TIME_COLUMNS = ["index", "issued", "sent", "first_token", "finished", "tokens", "failed"]
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -85,7 +92,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--user-conf", required=True)
     parser.add_argument("--output-log-dir", required=True)
     parser.add_argument("--max-concurrency", type=int, default=256, help="requests in flight at most")
-    parser.add_argument("--request-timeout", type=float, default=3600.0, help="seconds per request")
+    parser.add_argument(
+        "--request-timeout", type=float, default=3600.0, help="seconds per request, queueing in the server included"
+    )
     return parser.parse_args()
 
 
@@ -113,12 +122,15 @@ class OpenAiSut:
         self.timeout = aiohttp.ClientTimeout(total=args.request_timeout)
         self.max_concurrency = args.max_concurrency
         self.stats = {"requests": 0, "errors": 0, "output_tokens": 0, "error_messages": []}
+        self.sample_times: list[list] = []
+        self.started = time.monotonic()
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self.loop.run_forever, name="sut-loop", daemon=True)
         self.session: aiohttp.ClientSession | None = None
         self.slots: asyncio.Semaphore | None = None
 
     def start(self) -> None:
+        self.started = time.monotonic()
         self.thread.start()
         asyncio.run_coroutine_threadsafe(self._open(), self.loop).result()
 
@@ -135,8 +147,9 @@ class OpenAiSut:
         self.thread.join()
 
     def issue_queries(self, samples) -> None:
+        issued = self._now()
         for sample in samples:
-            asyncio.run_coroutine_threadsafe(self._query(sample.id, sample.index), self.loop)
+            asyncio.run_coroutine_threadsafe(self._query(sample.id, sample.index, issued), self.loop)
 
     def flush_queries(self) -> None:
         pass
@@ -148,11 +161,17 @@ class OpenAiSut:
             prompt = {"prompt": self.prompts[index], "logprobs": 0, "return_tokens_as_token_ids": True}
         return {"model": self.model, **prompt, **self.generation, "stream": self.stream, "return_token_ids": True}
 
-    async def _query(self, sample_id: int, index: int) -> None:
+    def _now(self) -> float:
+        return round(time.monotonic() - self.started, 3)
+
+    async def _query(self, sample_id: int, index: int, issued: float) -> None:
         tokens: list[int] = []
         first_reported = False
+        first_token = None
+        failed = False
         async with self.slots:
             self.stats["requests"] += 1
+            sent = self._now()
             try:
                 async with self.session.post(self.url, json=self._payload(index)) as response:
                     if response.status != 200:
@@ -167,17 +186,20 @@ class OpenAiSut:
                             choices = json.loads(text[5:]).get("choices") or []
                             tokens += output_token_ids(choices[0]) if choices else []
                             if tokens and not first_reported:
+                                first_token = self._now()
                                 respond(lg.FirstTokenComplete, sample_id, tokens[:1])
                                 first_reported = True
                 if not tokens:
                     raise RuntimeError("the server returned no token ids")
             except Exception as exc:  # noqa: BLE001 -- every failure is counted, and LoadGen still needs an answer
+                failed = True
                 self.stats["errors"] += 1
                 if len(self.stats["error_messages"]) < MAX_RECORDED_ERRORS:
                     self.stats["error_messages"].append(f"sample {index}: {type(exc).__name__}: {exc}")
         if self.stream and not first_reported:
             respond(lg.FirstTokenComplete, sample_id, tokens[:1])
         self.stats["output_tokens"] += len(tokens)
+        self.sample_times.append([index, issued, sent, first_token, self._now(), len(tokens), failed])
         respond(lg.QuerySamplesComplete, sample_id, tokens, n_tokens=len(tokens))
 
 
@@ -235,6 +257,8 @@ def main() -> None:
         lg.DestroySUT(lg_sut)
         lg.DestroyQSL(qsl)
         (output / "sut_stats.json").write_text(json.dumps(sut.stats, indent=2) + "\n", encoding="utf-8")
+        times = {"columns": SAMPLE_TIME_COLUMNS, "rows": sut.sample_times}
+        (output / "sample_times.json").write_text(json.dumps(times) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

@@ -87,6 +87,7 @@ Importable API under `production_test_framework`:
 | `switch` | `NetworkSwitch` (ABC), `create_switch`, `SwitchType`, `NvidiaCumulusSwitch` (NVUE driver), `SwitchAPIError` |
 | `workload` | `Workload` (ABC), `CommandWorkload` (ABC), `PromptWorkload`, `InferencexWorkload`, `NcclWorkload`, `NcclTest`, `NcclTestResult`, `WorkloadResult` |
 | `telemetry` | `Otelp`, `OtelpConfig`, `create_otelp` |
+| `token_efficiency` | `token_efficiency`, `Answer`, `TokenEfficiency`, `gpu_energy_joules`, `read_graded_answers` — output tokens, time and energy per correct answer of a graded run |
 | `loadgen` | `LocustMetricsUser`, `LocustTestConfig`, `run_locust_test` |
 | `utils` | `wait_for` (generic polling) |
 | `cluster_config` | `ClusterConfig`, `Machine`, `Hardware`, `Software`, `Switch`, `Subnet`, `load_cluster_config`, `parse_cluster_config`, `ClusterConfigError` — the cluster inventory file format |
