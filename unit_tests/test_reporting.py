@@ -528,6 +528,20 @@ class TestStatusClasses:
         assert "warn" in self.cell_class(report, "wobbly", status_classes={"wobbly": "warn"})
 
 
+class TestCellTips:
+    """A table's hover text becomes each cell's title in the HTML report."""
+
+    def test_a_cell_with_a_tip_has_a_title(self, report):
+        report.table(["name", "value"], [["a", "3"]], tips=[["", "6 ÷ 2 'pairs' <b>"]])
+        html = rendered(report)
+        assert "<td class='num tip' title='6 ÷ 2 &#x27;pairs&#x27; &lt;b&gt;'>3</td>" in html
+        assert "<td>a</td>" in html
+
+    def test_without_tips_cells_have_no_title(self, report):
+        report.table(["name", "value"], [["a", "3"]])
+        assert "title=" not in rendered(report).split("<table>")[1]
+
+
 class TestNoFileMode:
     """Without a path the tables are logged instead, and nothing is written."""
 

@@ -18,15 +18,17 @@ messages, for the server to apply that model's own template, and the run is not 
 import hashlib
 import json
 import re
+import statistics
 import subprocess
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar
 
 import requests
 
 from production_test_framework.ssh import CommandResult
+from production_test_framework.token_efficiency import Answer, read_graded_answers
 from production_test_framework.workload.harness import HarnessInstallError, HarnessWorkload, VenvHarness, tail
 from production_test_framework.workload.inferencex_workload import benchmark_option_argv
 
@@ -45,8 +47,11 @@ __all__ = [
     "MlperfInstallError",
     "MlperfResult",
     "MlperfWorkload",
+    "SampleTime",
     "parse_detail_log",
     "parse_scores",
+    "read_sample_times",
+    "sut_timing",
 ]
 
 INFERENCE_REPO = "https://github.com/mlcommons/inference.git"
@@ -141,6 +146,7 @@ class Benchmark:
     *reference_dir*, with ``{log}``, ``{dataset}``, ``{tokenizer}``, ``{count}`` and ``{run_dir}``
     filled in. *scores_any_tokenizer* is False when it decodes with the reference model's tokenizer
     whatever model was served, so only the reference model's accuracy runs can be scored.
+    *graded_answers* names the file in the run directory where the evaluation grades each answer.
     """
 
     name: str
@@ -160,6 +166,7 @@ class Benchmark:
     accuracy_generation: Mapping[str, Any] = field(default_factory=dict)
     scores_any_tokenizer: bool = True
     graders: bool = False
+    graded_answers: str | None = None
 
     def dataset_for(self, mode: str) -> DatasetFile:
         return self.accuracy_dataset if mode == "accuracy" and self.accuracy_dataset else self.dataset
@@ -288,12 +295,14 @@ BENCHMARKS: dict[str, Benchmark] = {
                 "{tokenizer}",
                 "--output-file",
                 "{run_dir}/accuracy.json",
+                "--verbose",
             ),  # fmt: skip
             targets=(
                 AccuracyTarget("exact_match", 83.13 * 0.99),
                 AccuracyTarget("tokens_per_sample", maximum=9999 * 1.1),
             ),
             graders=True,
+            graded_answers="accuracy.json",
         ),
     )
 }
@@ -312,6 +321,7 @@ DETAIL_LOG = "mlperf_log_detail.txt"
 SUMMARY_LOG = "mlperf_log_summary.txt"
 ACCURACY_LOG = "mlperf_log_accuracy.json"
 SUT_STATS = "sut_stats.json"
+SAMPLE_TIMES = "sample_times.json"
 
 EVALUATION_TIMEOUT = 3 * 3600.0
 DOWNLOAD_CHUNK = 1 << 20
@@ -443,11 +453,64 @@ def tokens_per_sample(accuracy_log: Path) -> float | None:
     return sum(counts.values()) / len(counts) if counts else None
 
 
+@dataclass(frozen=True)
+class SampleTime:
+    """One sample's times in seconds from mlperf_sut_openai.py's start; first_token only when streamed."""
+
+    index: int
+    issued: float
+    sent: float
+    first_token: float | None
+    finished: float
+    tokens: int
+    failed: bool
+
+    @property
+    def seconds(self) -> float:
+        """From LoadGen issuing the sample to its answer, waiting for a free request slot included."""
+        return self.finished - self.issued
+
+
+def read_sample_times(path: Path) -> dict[int, SampleTime]:
+    """Each sample's times in mlperf_sut_openai.py's sample_times.json, by dataset index; {} when unreadable."""
+    try:
+        content = json.loads(path.read_text(encoding="utf-8"))
+        columns = content["columns"]
+        times = [SampleTime(**dict(zip(columns, row, strict=True))) for row in content["rows"]]
+    except OSError, ValueError, KeyError, TypeError:
+        return {}
+    return {time.index: time for time in times}
+
+
+def sut_timing(times: Iterable[SampleTime]) -> dict[str, float]:
+    """
+    LoadGen's throughput and latency results, under its detail log keys, from the SUT's own sample
+    times, for runs LoadGen does not time (accuracy mode); {} without samples.
+    """
+    times = list(times)
+    if not times:
+        return {}
+    seconds = max(time.finished for time in times) - min(time.issued for time in times)
+    if seconds <= 0:
+        return {}
+    completed = [time for time in times if not time.failed]
+    latencies = [time.seconds for time in times]
+    return {
+        "result_samples_per_second": len(times) / seconds,
+        "result_completed_samples_per_sec": len(completed) / seconds,
+        "result_tokens_per_second": sum(time.tokens for time in times) / seconds,
+        "result_completed_tokens_per_second": sum(time.tokens for time in completed) / seconds,
+        "result_mean_latency_ns": round(statistics.fmean(latencies) * 1e3) * 1e6,
+        "result_max_latency_ns": round(max(latencies) * 1e3) * 1e6,
+    }
+
+
 @dataclass
 class MlperfResult:
     """
     One MLPerf run: LoadGen's detail log entries (:attr:`detail`) and summary, the SUT's request
-    counts, and in accuracy mode the evaluation's scores, whose failure to compute is recorded here.
+    counts, and in accuracy mode the evaluation's scores, whose failure to compute is recorded here,
+    and each answer's grade where the evaluation gives them.
     """
 
     run_dir: Path
@@ -457,6 +520,8 @@ class MlperfResult:
     sut_stats: dict[str, Any]
     accuracy: dict[str, float] = field(default_factory=dict)
     accuracy_error: str = ""
+    answers: list[Answer] = field(default_factory=list)
+    sample_times: dict[int, SampleTime] = field(default_factory=dict)
 
     @property
     def requests(self) -> int:
@@ -490,8 +555,10 @@ class MlperfWorkload(HarnessWorkload):
 
     When *model* is not the benchmark's reference model, its prompts go as chat messages and the
     run is :attr:`official` no more. *sut_options* become mlperf_sut_openai.py flags by the same
-    rules as AgentX's aiperf_options. *loadgen_settings* go into the run's user.conf as
-    ``<benchmark>.<scenario>.<key> = <value>``, over the mlperf.conf LoadGen has built in.
+    rules as AgentX's aiperf_options; without a request_timeout, a request may take as long as the
+    run's *timeout*, since Offline sends more requests than the server runs at once.
+    *loadgen_settings* go into the run's user.conf as ``<benchmark>.<scenario>.<key> = <value>``,
+    over the mlperf.conf LoadGen has built in.
     """
 
     workload_name = "MLPerf"
@@ -583,7 +650,7 @@ class MlperfWorkload(HarnessWorkload):
             "--lg-model-name", self._benchmark.loadgen_name,
             "--user-conf", str(user_conf),
             "--output-log-dir", str(self._run_dir),
-            *benchmark_option_argv(self._sut_options),
+            *benchmark_option_argv({"request_timeout": self._timeout, **self._sut_options}),
         ])  # fmt: skip
 
     def parse_output(self, result: CommandResult) -> MlperfResult:
@@ -600,9 +667,16 @@ class MlperfWorkload(HarnessWorkload):
             detail=detail,
             summary=summary_path.read_text(encoding="utf-8") if summary_path.is_file() else "",
             sut_stats=sut_stats,
+            sample_times=read_sample_times(self._run_dir / SAMPLE_TIMES),
         )
         if self._mode == "accuracy":
             outcome.accuracy, outcome.accuracy_error = self._evaluate(sut_stats.get("samples"))
+            if self._benchmark.graded_answers:
+                times = outcome.sample_times
+                outcome.answers = [
+                    replace(answer, seconds=times[answer.sample].seconds) if answer.sample in times else answer
+                    for answer in read_graded_answers(self._run_dir / self._benchmark.graded_answers)
+                ]
         return outcome
 
     def _evaluate(self, count: int | None) -> tuple[dict[str, float], str]:
