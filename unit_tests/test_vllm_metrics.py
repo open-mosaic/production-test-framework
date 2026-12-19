@@ -18,7 +18,15 @@ from production_test_framework.reporting.power import (
     kv_cache_figure,
     report_power,
 )
-from production_test_framework.vllm.metrics import MetricsUnavailable, WorkerReading, metric_values, worker_reading
+from production_test_framework.vllm.metrics import (
+    MetricsUnavailable,
+    StoreTransfers,
+    WorkerReading,
+    metric_values,
+    read_store_transfers,
+    store_transfers_since,
+    worker_reading,
+)
 from production_test_framework.vllm.server import VllmWorker
 
 METRICS = """# HELP vllm:kv_cache_usage_perc KV-cache usage. 1 means 100 percent usage.
@@ -85,6 +93,26 @@ class TestSamplerWorkers:
         assert summary.errors == ["vLLM metrics: node:8200: refused"]
         assert summary.gpu_roles == {0: "prefill", 1: "decode"}
         assert summary.worker_roles == {"node:8100": "prefill", "node:8200": "decode"}
+        assert summary.worker_gpus == {"node:8100": 1, "node:8200": 1}
+
+    def test_reads_the_metrics_urls_given(self):
+        sampler = PowerSampler()
+        with patch("production_test_framework.agentx.power.threading.Thread"):
+            sampler.start(
+                [VllmWorker("prefill", 8100, (0,), hostname="node"), VllmWorker("decode", 8200, (1,), hostname="node")],
+                ["http://other:8000/metrics"],
+            )
+        with (
+            patch("production_test_framework.agentx.power.gpu_readings", return_value=[]),
+            patch(
+                "production_test_framework.agentx.power.worker_reading", return_value=WorkerReading("other:8000")
+            ) as read,
+        ):
+            sampler._sample()
+        summary = sampler.stop()
+        read.assert_called_once_with("http://other:8000/metrics")
+        assert summary.gpu_roles == {0: "prefill", 1: "decode"}
+        assert summary.worker_roles == summary.worker_gpus == {}
 
     def test_no_urls_reads_no_worker(self):
         sampler = PowerSampler()
@@ -261,3 +289,42 @@ class TestSamplerTiming:
             sampler._run()
         # Due at 5 (sampled by 1), then 15 after overrunning 10 (sampled by 12), then 20.
         assert waits == [4.0, 3.0, 4.0]
+
+
+def _store_text(*samples: tuple[str, str, float, float, int]) -> str:
+    lines = []
+    for operation, status, moved, seconds, count in samples:
+        labels = f'{{engine="0",model_name="Qwen/Qwen3-8B",operation="{operation}",status="{status}"}}'
+        lines += [
+            f"vllm:mooncake_store_operation_bytes_total{labels} {moved}",
+            f"vllm:mooncake_store_operation_bytes_created{labels} 1.79e+09",
+            f"vllm:mooncake_store_operation_time_seconds_sum{labels} {seconds}",
+            f"vllm:mooncake_store_operation_time_seconds_count{labels} {count}",
+            f"vllm:mooncake_store_operation_total{labels} {count}",
+        ]
+    return "\n".join(lines)
+
+
+class TestStoreTransfers:
+    URL = "http://node:8100/metrics"
+
+    def _since(self, before, after) -> list[StoreTransfers] | None:
+        with patch("production_test_framework.vllm.metrics.requests.get", side_effect=[before, after]):
+            return store_transfers_since(read_store_transfers([self.URL]))
+
+    def test_a_counter_missing_before_the_run_starts_at_zero(self):
+        after = _store_text(("load_get", "ok", 4e9, 2, 3), ("save_put", "ok", 6e9, 3, 5))
+        assert self._since(_response(METRICS), _response(after)) == [StoreTransfers(4e9, 2, 0, 6e9, 3, 0)]
+
+    def test_leaves_out_what_came_before_the_run(self):
+        before = _store_text(("load_get", "ok", 1e9, 1, 1), ("load_get", "partial_failure", 1e9, 1, 4))
+        after = _store_text(
+            ("load_get", "ok", 3e9, 2, 2), ("load_get", "partial_failure", 1e9, 1, 4), ("save_put", "error", 5e9, 1, 2)
+        )
+        assert self._since(_response(before), _response(after)) == [StoreTransfers(2e9, 1, 0, 5e9, 1, 2)]
+
+    def test_an_unreadable_or_restarted_worker_is_unknown(self):
+        text = _store_text(("load_get", "ok", 4e9, 2, 3))
+        assert self._since(_response(text), _response(METRICS)) is None
+        assert self._since(_response(text), _response(status=503)) is None
+        assert self._since(_response(status=503), _response(text)) is None

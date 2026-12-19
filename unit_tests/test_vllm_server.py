@@ -3,12 +3,16 @@
 
 """Unit tests for starting vLLM in docker on a host."""
 
+import json
+import shlex
 from unittest.mock import patch
 
 import pytest
 
+from production_test_framework.host import Host
 from production_test_framework.ssh import CommandResult
 from production_test_framework.vllm import server
+from production_test_framework.vllm.mooncake_store import MooncakeStore, rdma_devices
 from production_test_framework.vllm.server import (
     AMD,
     NVIDIA,
@@ -209,6 +213,29 @@ class TestDeployment:
         (run,) = host.docker_runs()
         assert "rocm/vllm:rdna" in run and server.VLLM_IMAGES[AMD] not in run
 
+    @pytest.mark.parametrize(
+        ("workers", "kv_transfer", "image"),
+        [
+            (disaggregated_workers(Pool(), Pool()), "nixl-push", "vllm/vllm-openai:v0.34.0"),
+            (disaggregated_workers(Pool(), Pool()), "nixl", server.VLLM_IMAGE),
+            (aggregated_workers(8080, 1), "nixl-push", server.VLLM_IMAGE),
+        ],
+    )
+    def test_a_push_on_nvidia_takes_an_image_that_has_it(self, tmp_path, workers, kv_transfer, image):
+        assert _deployment(FakeHost(), workers, log_dir=tmp_path, kv_transfer=kv_transfer).image == image
+
+    @pytest.mark.parametrize("workers", [aggregated_workers(8080, 1), disaggregated_workers(Pool(), Pool())])
+    def test_a_store_on_nvidia_takes_an_image_that_has_it(self, tmp_path, workers):
+        deployment = _deployment(FakeHost(), workers, log_dir=tmp_path, kv_transfer="nixl", store=MooncakeStore())
+        assert deployment.image == server.PUSH_VLLM_IMAGES[server.NVIDIA]
+        assert server.default_image(AMD, store=True) == server.ROCM_VLLM_IMAGE
+
+    def test_an_image_given_is_kept_for_a_push(self, tmp_path):
+        workers = disaggregated_workers(Pool(), Pool())
+        deployment = _deployment(FakeHost(), workers, log_dir=tmp_path, kv_transfer="nixl-push", image="mine:1")
+        assert deployment.image == "mine:1"
+        assert server.default_image(AMD, "nixl-push") == server.ROCM_VLLM_IMAGE
+
     def test_nvidia_mounts_the_hosts_cuda_cache_made_first(self, tmp_path):
         host = FakeHost(local=False)
         _deployment(host, aggregated_workers(8080, 1), log_dir=tmp_path).start()
@@ -255,6 +282,34 @@ class TestDeployment:
         assert router[router.index("--ulimit") + 1] == f"nofile={server.ROUTER_OPEN_FILES}:{server.ROUTER_OPEN_FILES}"
         assert len(deployment.worker_containers) == 2 and deployment.containers[-1].startswith("agentx-router-")
 
+    def test_a_store_starts_its_master_first_and_only_prefill_uses_it(self, tmp_path):
+        host = FakeHost()
+        workers = disaggregated_workers(Pool(), Pool())
+        with patch.object(server, "master_answers", side_effect=[False, True, True]):
+            _deployment(host, workers, log_dir=tmp_path, store=MooncakeStore("32GB", "rdma", "mlx5_0")).start()
+        master, prefill, decode, _ = host.docker_runs()
+        assert master[master.index("--entrypoint") + 1] == "mooncake_master" and "--metrics_port=9003" in master
+        assert "PYTHONHASHSEED=0" in prefill and "MOONCAKE_CONFIG_PATH=/tmp/mooncake.json" in prefill
+        assert '"global_segment_size": "32GB"' in prefill[-1] and '"device_name": "mlx5_0"' in prefill[-1]
+        assert prefill[-1].index("NixlConnector") < prefill[-1].index("MooncakeStoreConnector")
+        assert "MooncakeStoreConnector" not in decode[-1] and "NixlConnector" in decode[-1]
+        assert "/dev/infiniband" in prefill and "memlock=-1" in prefill and "/dev/infiniband" not in decode
+
+    def test_an_aggregated_server_uses_the_store_alone(self, tmp_path):
+        host = FakeHost()
+        with patch.object(server, "master_answers", side_effect=[False, True, True]):
+            _deployment(host, aggregated_workers(8080, 1), log_dir=tmp_path, store=MooncakeStore()).start()
+        worker = host.docker_runs()[1]
+        assert "MooncakeStoreConnector" in worker[-1] and "MultiConnector" not in worker[-1]
+        assert "/dev/infiniband" not in worker
+
+    def test_a_store_already_running_is_not_replaced(self, tmp_path):
+        with (
+            patch.object(server, "master_answers", return_value=True),
+            pytest.raises(VllmError, match="a Mooncake master already answers"),
+        ):
+            _deployment(FakeHost(), aggregated_workers(8080, 1), log_dir=tmp_path, store=MooncakeStore()).start()
+
     def test_hf_token_goes_on_stdin(self, tmp_path):
         host = FakeHost()
         with patch.object(host, "shell", wraps=host.shell) as shell:
@@ -272,6 +327,29 @@ class TestDeployment:
             with _deployment(host, aggregated_workers(8080, 1), tmp_path):
                 pass
         assert remove.call_args.args[0].startswith("vllm-") and remove.call_args.kwargs["host"] is host
+
+    @pytest.mark.parametrize("kv_transfer, connector", [("nixl", "NixlConnector"), ("nixl-push", "NixlPushConnector")])
+    def test_prefill_and_decode_agree_on_who_moves_the_kv_cache(self, tmp_path, kv_transfer, connector):
+        host = FakeHost()
+        with patch.object(server, "master_answers", side_effect=[False, True, True]):
+            _deployment(
+                host,
+                disaggregated_workers(Pool(), Pool()),
+                log_dir=tmp_path,
+                store=MooncakeStore(),
+                kv_transfer=kv_transfer,
+            ).start()
+        _, prefill, decode, _ = host.docker_runs()
+        assert f'"{connector}"' in prefill[-1] and f'"{connector}"' in decode[-1]
+
+    @pytest.mark.parametrize("kv_transfer, lease", [("nixl", server.PULL_KV_LEASE_S), ("nixl-push", None)])
+    def test_a_pull_holds_the_kv_cache_longer_than_vllms_lease(self, tmp_path, kv_transfer, lease):
+        host = FakeHost()
+        _deployment(host, disaggregated_workers(Pool(), Pool()), log_dir=tmp_path, kv_transfer=kv_transfer).start()
+        for run in host.docker_runs()[:2]:
+            argv = shlex.split(run[-1])
+            config = json.loads(argv[argv.index("--kv-transfer-config") + 1])
+            assert config.get("kv_connector_extra_config", {}).get("kv_lease_duration") == lease
 
     def test_an_unknown_kv_transfer(self, tmp_path):
         workers = disaggregated_workers(Pool(), Pool())
@@ -303,3 +381,21 @@ class TestDeployment:
         with pytest.raises(VllmError, match=r"exited; its log is .*\.log\.\nvLLM had 4\.46 GiB") as raised:
             _deployment(host, aggregated_workers(8080, 1), log_dir=tmp_path, startup_timeout=0.1).start()
         assert "max_model_len: 64976" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("ports", "devices"),
+    [
+        ("", []),
+        ("mlx5_0 1: DOWN 400 Gb/sec (4X NDR)", []),
+        (
+            "mlx5_1 4: ACTIVE 400 Gb/sec (4X NDR)\nmlx5_0 4: ACTIVE 400 Gb/sec (4X NDR)\n"
+            "mlx5_2 4: ACTIVE 25 Gb/sec (1X EDR)\nmlx5_3 1: DOWN 800 Gb/sec (4X XDR)",
+            ["mlx5_0", "mlx5_1"],
+        ),
+    ],
+)
+def test_rdma_devices_are_the_fastest_with_a_link(ports, devices):
+    host = Host()
+    with patch.object(host, "shell", return_value=CommandResult(0, ports, "")):
+        assert rdma_devices(host) == devices

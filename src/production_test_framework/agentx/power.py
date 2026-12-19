@@ -228,7 +228,8 @@ class PowerSummary:
     """
     What a :class:`PowerSampler` saw; per-GPU figures are averaged across the GPUs, and *timeline*
     holds every sample. *gpu_roles* and *worker_roles* give each GPU index and worker endpoint's vLLM
-    role (``server``, ``prefill`` or ``decode``) where the sampler was given the workers.
+    role (``server``, ``prefill`` or ``decode``) where the sampler was given the workers, and
+    *worker_gpus* each such endpoint's number of GPUs.
     """
 
     samples: int = 0
@@ -246,6 +247,7 @@ class PowerSummary:
     timeline: list[GpuSample] = field(default_factory=list)
     gpu_roles: dict[int, str] = field(default_factory=dict)
     worker_roles: dict[str, str] = field(default_factory=dict)
+    worker_gpus: dict[str, int] = field(default_factory=dict)
 
 
 class PowerSampler:
@@ -282,6 +284,7 @@ class PowerSampler:
         self._metrics_urls: tuple[str, ...] = ()
         self._gpu_roles: dict[int, str] = {}
         self._worker_roles: dict[str, str] = {}
+        self._worker_gpus: dict[str, int] = {}
 
     def _gpu_readings(self) -> list[GpuReading]:
         try:
@@ -335,11 +338,19 @@ class PowerSampler:
             due += self._interval * max(1, math.ceil((now - due) / self._interval))
             self._stop.wait(max(0.0, due - now))
 
-    def start(self, workers: Sequence[VllmWorker] = ()) -> None:
-        """Sample afresh until :meth:`stop`, reading each of the vLLM *workers*' metrics too."""
-        self._metrics_urls = tuple(f"{worker.url}/metrics" for worker in workers)
+    def start(self, workers: Sequence[VllmWorker] = (), metrics_urls: Sequence[str] | None = None) -> None:
+        """
+        Sample afresh until :meth:`stop`, reading each of the vLLM *workers*' metrics too, or those
+        at *metrics_urls* when given, such as workers on other hosts.
+        """
+        self._metrics_urls = (
+            tuple(metrics_urls) if metrics_urls is not None else tuple(f"{worker.url}/metrics" for worker in workers)
+        )
+        read = {urlsplit(url).netloc for url in self._metrics_urls}
         self._gpu_roles = {gpu: worker.role for worker in workers for gpu in worker.gpus}
-        self._worker_roles = {urlsplit(worker.url).netloc: worker.role for worker in workers}
+        known = {netloc: worker for worker in workers if (netloc := urlsplit(worker.url).netloc) in read}
+        self._worker_roles = {netloc: worker.role for netloc, worker in known.items()}
+        self._worker_gpus = {netloc: len(worker.gpus) for netloc, worker in known.items()}
         self._stop.clear()
         self._started = time.monotonic()
         self._timeline, self._limits, self._wall, self._errors = [], [], [], {}
@@ -369,4 +380,5 @@ class PowerSampler:
             timeline=list(self._timeline),
             gpu_roles=dict(self._gpu_roles),
             worker_roles=dict(self._worker_roles),
+            worker_gpus=dict(self._worker_gpus),
         )
