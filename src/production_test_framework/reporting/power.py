@@ -23,8 +23,8 @@ BUSY_CAPTION = (
 
 #: Caption under the KV cache figure when it has a transfer panel.
 TRANSFER_RATE_CAPTION = (
-    "Transfer rate is the KV cache each decode worker pulled from the prefill workers over NIXL in each "
-    "sample period, from vLLM's metrics; workers that moved none are left out."
+    "Transfer rate is the KV cache each worker moved over NIXL in each sample period, from vLLM's metrics, "
+    "which count it on decode when it pulls and on prefill when it pushes; workers that moved none are left out."
 )
 
 Lines = list[tuple[str, list[tuple[float, float]]]]
@@ -129,7 +129,7 @@ def _usage_lines(timeline: list[GpuSample]) -> Lines:
 
 
 def _transfer_rates(timeline: list[GpuSample]) -> list[tuple[float, list[tuple[str, float | None]]]]:
-    """GB/s each worker pulled between samples; workers that never moved any are left out."""
+    """GB/s each worker moved between samples; workers that never moved any are left out."""
     last: dict[str, tuple[float, float]] = {}
     rates: list[tuple[float, list[tuple[str, float | None]]]] = []
     moved: set[str] = set()

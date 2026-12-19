@@ -83,6 +83,15 @@ SCORING_TIMEOUT = 900.0
 PLOT_TIMEOUT = 900.0
 
 
+def plot_errors(log: Path, width: int = 200) -> str:
+    """The ERROR lines of aiperf's plot log, each cut to *width* characters."""
+    try:
+        lines = log.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return ""
+    return "\n".join(line.split(" - ERROR - ", 1)[1][:width] for line in lines if " - ERROR - " in line)
+
+
 class AgentxInstallError(HarnessInstallError):
     """The harness could not be installed; the message names the step and its output."""
 
@@ -248,6 +257,10 @@ class AgentxWorkload(HarnessWorkload):
 
     workload_name = "AgentX"
     log_name = "aiperf.log"
+    #: Whether the replayed requests form multi-call sessions worth reporting as such
+    has_sessions = True
+    #: The tokens of a trace's prefix block, to report TTFT by cached tokens; None to leave that out
+    prefix_block_tokens: ClassVar[int | None] = None
 
     def __init__(
         self,
@@ -362,6 +375,6 @@ class AgentxWorkload(HarnessWorkload):
             return [], f"aiperf plot did not run: {exc}"
         plots = sorted(output.glob("*.png")) if output.is_dir() else []
         if done.returncode != 0 or not plots:
-            detail = tail(done.stdout + done.stderr, 8)
+            detail = plot_errors(output / "aiperf_plot.log") or tail(done.stdout + done.stderr, 8)
             return plots, f"aiperf plot produced {len(plots)} plot(s) (exit status {done.returncode}):\n{detail}"
         return plots, ""

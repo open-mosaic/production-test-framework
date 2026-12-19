@@ -7,21 +7,26 @@ metric it produced, and its plots, titled with the workload's name.
 
 import base64
 import html
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from ..agentx.gpu_economics import ECONOMICS_METRICS, SYSTEM_QUERY, X_AXIS_METRICS, EconomicsInputs, economics_metrics
 from ..agentx.power import PowerSummary
-from ..agentx.server_metrics import worker_kv_stats
+from ..agentx.server_metrics import mooncake_store_stats, worker_kv_stats
+from ..vllm.metrics import StoreTransfers
 from ..workload.agentx_workload import AgentxResult, AgentxWorkload
+from ..workload.mooncake_workload import ExpectedHitRate
 from ..workload.workload import WorkloadResult
+from .cached_tokens import report_cached_ttft
 from .charts import latency_percentile_figure, scatter_figure
 from .environment import benchmark_option_rows, display_path
 from .formatting import convert_time, format_cell, format_duration, format_for_unit, format_number
-from .kv_cache import report_kv_cache
+from .kv_cache import report_kv_cache, worker_roles
 from .power import report_power
 from .sessions import aiperf_session_latency, session_figure, session_rows
+from .ttft_split import report_ttft_split
 from .workload import _token_ratio
 
 __all__ = [
@@ -196,6 +201,21 @@ def flattened_rows(data: Mapping[str, Any]) -> list[list[str]]:
     return [[key, format_cell(value)] for key, value in _flatten(data) if value not in (None, {}, [])]
 
 
+#: InferenceX's cache rates over every worker's prompt tokens, in which the P to D handoff counts as a hit
+_POOLED_CACHE_RATES = ("cpu_cache_hit_rate", "external_cache_hit_rate", "overall_cache_hit_rate")
+
+
+def _report_server_metrics(reporter, name: str, server: Mapping[str, Any], disaggregated: bool) -> None:
+    if disaggregated and (cache := server.get("cache")):
+        server = {**server, "cache": {key: value for key, value in cache.items() if key not in _POOLED_CACHE_RATES}}
+    reporter.table(["metric", "value"], flattened_rows(server), title=f"{name} server metrics", left={1})
+    if disaggregated:
+        reporter.note(
+            f"InferenceX's {', '.join(_POOLED_CACHE_RATES)} are left out: they pool prefill and decode, so they "
+            "count the P to D handoff as cache hits. See the KV cache hit rate by role."
+        )
+
+
 def agentx_latency_figure(aggregate: Mapping[str, Any]) -> str:
     """aiperf's TTFT, ITL and end-to-end latency percentiles, drawn by :func:`latency_percentile_figure`."""
     latency = {}
@@ -287,7 +307,7 @@ def _report_agentx_tables(reporter, name: str, result: AgentxResult, runtime: fl
     if tokens := _get(scored, "request_metrics", "tokens"):
         reporter.table(headers, agentx_token_rows(tokens), title=f"{name} tokens per request", left={1})
     if server := scored.get("server_metrics"):
-        reporter.table(["metric", "value"], flattened_rows(server), title=f"{name} server metrics", left={1})
+        _report_server_metrics(reporter, name, server, bool(worker_roles(worker_kv_stats(result.artifact_dir))))
 
     reporter.table(
         ["metric", "unit", *AIPERF_STAT_COLUMNS],
@@ -460,24 +480,42 @@ def report_agentx_result(
     history: Sequence[tuple[str, Mapping[str, Any]]] = (),
     power: PowerSummary | None = None,
     run_label: str = "this run",
+    store_transfers: Sequence[StoreTransfers] | None = None,
+    expected_hits: Callable[..., ExpectedHitRate] | None = None,
 ) -> None:
     """
     Write *result* into *reporter*: the result tables, power and KV cache use, then the figures.
 
     With *economics*, adds the InferenceX cost and power metrics, charted against each x-axis
     with one point per *history* run, ``(label, scored aggregate)``, besides this one, labelled
-    *run_label*.
+    *run_label*. *store_transfers* is what each worker moved to and from a Mooncake store in the run;
+    without it, the store's table uses aiperf's counts. *expected_hits* estimates the prefix cache hit
+    rate of the requests replayed for given cache sizes.
     """
     name = workload.workload_name
     match result.result:
         case AgentxResult() as agentx:
             reporter.note(f"{name} artifacts: {display_path(agentx.run_dir)}")
             _report_agentx_tables(reporter, name, agentx, result.runtime)
-            sessions = aiperf_session_latency(agentx.artifact_dir / PROFILE_EXPORT_FILE)
+            sessions = workload.has_sessions and aiperf_session_latency(agentx.artifact_dir / PROFILE_EXPORT_FILE)
             if sessions:
                 reporter.table(["measure", "value", "unit"], session_rows(sessions), title=f"{name} sessions", left={2})
             report_power(reporter, power)
-            report_kv_cache(reporter, worker_kv_stats(agentx.artifact_dir), power.worker_roles if power else None)
+            workers = worker_kv_stats(agentx.artifact_dir)
+            roles = power.worker_roles if power else None
+            report_kv_cache(
+                reporter,
+                workers,
+                roles,
+                mooncake_store_stats(agentx.artifact_dir),
+                Counter(power.gpu_roles.values()) if power else None,
+                store_transfers,
+                expected_hits,
+                worker_gpus=power.worker_gpus if power else None,
+            )
+            report_ttft_split(reporter, workers, roles, agentx.metrics.get("time_to_first_token"))
+            if workload.prefix_block_tokens:
+                report_cached_ttft(reporter, agentx.artifact_dir / PROFILE_EXPORT_FILE, workload.prefix_block_tokens)
             if economics is not None and agentx.scored:
                 _report_agentx_economics_tables(reporter, name, agentx.scored, economics)
             _report_agentx_figures(reporter, name, agentx)

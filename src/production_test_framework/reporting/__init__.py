@@ -22,7 +22,8 @@ The submodules are layered so a caller only imports what it needs:
 * :mod:`~.agentx` -- the configuration, result tables and plots of an AgentX run.
 * :mod:`~.mlperf` -- the configuration and result tables of an MLPerf run.
 * :mod:`~.power` -- the power, GPU activity and vLLM KV cache use sampled during a run.
-* :mod:`~.kv_cache` -- each vLLM worker's KV cache usage and transfers during a run.
+* :mod:`~.kv_cache` -- each vLLM worker's KV cache usage and transfers during a run, and its Mooncake store.
+* :mod:`~.cached_tokens` -- TTFT against the prompt tokens each request found cached.
 * :mod:`~.assets` -- the header logo, embedded into the report file itself.
 """
 
