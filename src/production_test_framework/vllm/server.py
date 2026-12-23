@@ -233,6 +233,10 @@ class VllmWorker:
     def url(self) -> str:
         return f"http://{self.hostname}:{self.port}"
 
+    def host_of(self, target: str) -> str:
+        """The hostname of the machine the worker runs on: its node's, else *target*, the deployment's."""
+        return self.hostname if self.address else target
+
     @property
     def router_url(self) -> str:
         """The worker's URL from the router: at its address, else from its own host, beside the router."""

@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
 # Copyright (c) 2026 Delos Data, Inc.
 """
-Power readings on this host: per-GPU power and activity from ``nvidia-smi`` or ``amd-smi``, which
-need no privileges, and whole-server wall power from the BMC through ``ipmitool``, which needs root.
-:class:`PowerSampler` can also read each vLLM worker's KV cache figures from its ``/metrics``, and
-note which GPUs prefill and which decode.
+Power readings on a host: per-GPU power and activity from ``nvidia-smi`` or ``amd-smi``, which need
+no privileges, and whole-server wall power from the BMC through ``ipmitool``, which needs root.
+:class:`PowerSampler` reads them on one host or on each host a run's workers use, can also read
+each vLLM worker's KV cache figures from its ``/metrics``, and notes which GPUs prefill and which
+decode.
 """
 
 import math
@@ -13,9 +14,9 @@ import shlex
 import statistics
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from urllib.parse import urlsplit
 
 from ..gpus import AMD, NVIDIA, AmdSmiError, GpuVendor, amd_smi_json, smi_number
@@ -79,6 +80,7 @@ class GpuReading:
     """
     One GPU at one moment: power and its cap in watts, the % of time it was running a kernel
     (busy), and the % of time its memory was read or written; None where the tool reports none.
+    *host* names its machine where a run samples several.
     """
 
     index: int
@@ -86,6 +88,16 @@ class GpuReading:
     limit_w: float | None = None
     busy_pct: float | None = None
     memory_busy_pct: float | None = None
+    host: str = ""
+
+    @property
+    def label(self) -> str:
+        return _gpu_label(self.host, self.index)
+
+
+def _gpu_label(host: str, index: int) -> str:
+    """GPU *index*, named with its *host* where a run samples several."""
+    return f"{host} GPU {index}" if host else f"GPU {index}"
 
 
 @dataclass(frozen=True)
@@ -226,11 +238,13 @@ def _mean(values) -> float | None:
 @dataclass
 class PowerSummary:
     """
-    What a :class:`PowerSampler` saw; per-GPU figures are averaged across the GPUs, and *timeline*
-    holds every sample. *gpu_roles* and *worker_roles* give each GPU index and worker endpoint's vLLM
-    role (``server``, ``prefill`` or ``decode``) where the sampler was given the workers,
-    *worker_gpus* each such endpoint's number of GPUs, and *role_worker_gpus* each role's GPUs per
-    worker, the same for each of its workers, whether or not their endpoints were read.
+    What a :class:`PowerSampler` saw, on every host it sampled: per-GPU figures are averaged across
+    the GPUs, *gpu_count* adds up the hosts' GPUs, server wall power adds up the hosts' readings in
+    the samples where every host was read, and *timeline* holds every sample. *gpu_roles* and
+    *worker_roles* give each GPU (by :attr:`GpuReading.label`) and worker endpoint's vLLM role
+    (``server``, ``prefill`` or ``decode``) where the sampler was given the workers, *worker_gpus*
+    each such endpoint's number of GPUs, and *role_worker_gpus* each role's GPUs per worker, the
+    same for each of its workers, whether or not their endpoints were read.
     """
 
     samples: int = 0
@@ -246,7 +260,7 @@ class PowerSummary:
     server_unavailable: str | None = None
     errors: list[str] = field(default_factory=list)
     timeline: list[GpuSample] = field(default_factory=list)
-    gpu_roles: dict[int, str] = field(default_factory=dict)
+    gpu_roles: dict[str, str] = field(default_factory=dict)
     worker_roles: dict[str, str] = field(default_factory=dict)
     worker_gpus: dict[str, int] = field(default_factory=dict)
     role_worker_gpus: dict[str, int] = field(default_factory=dict)
@@ -255,8 +269,9 @@ class PowerSummary:
 class PowerSampler:
     """
     Sample GPU power and activity, and server power when *server* is set, every *interval* seconds, on
-    *host*, else this machine. *server_unavailable* says why server power is not sampled, e.g.
-    :data:`NEEDS_SUDO`. Given vLLM workers, :meth:`start` also samples their metrics.
+    *host*, else this machine; given several *hosts* by hostname, *host* among them, on each of them.
+    *server_unavailable* says why server power is not sampled, e.g. :data:`NEEDS_SUDO`. Given vLLM
+    workers, :meth:`start` also samples their metrics.
     """
 
     def __init__(
@@ -266,10 +281,14 @@ class PowerSampler:
         server_unavailable: str | None = None,
         interval: float = DEFAULT_SAMPLE_INTERVAL,
         host: Host | None = None,
+        hosts: Mapping[str, Host] | None = None,
         vendor: GpuVendor = NVIDIA,
     ):
         self._server = server
-        self._host = host
+        several = len(hosts or ()) > 1 and host is not None
+        #: The hosts sampled, by hostname; "" for *host* alone, whose GPUs then go unnamed
+        self._hosts: dict[str, Host | None] = dict(hosts) if several else {"": host}
+        self._own = host.hostname if several else ""
         self._vendor = vendor
         self._server_unavailable = server_unavailable
         self._interval = interval
@@ -277,27 +296,29 @@ class PowerSampler:
         self._thread: threading.Thread | None = None
         self._started = time.monotonic()
         self._timeline: list[GpuSample] = []
-        self._limits: list[float] = []
-        self._gpu_count = 0
+        self._limits: dict[str, list[float]] = {}
+        self._gpu_counts: dict[str, int] = {}
         self._wall: list[float] = []
         self._samples = 0
         self._errors: dict[str, str] = {}
-        self._amd_limits: dict[int, float | None] | None = None
+        self._amd_limits: dict[str, dict[int, float | None]] = {}
         self._metrics_urls: tuple[str, ...] = ()
-        self._gpu_roles: dict[int, str] = {}
+        self._gpu_roles: dict[str, str] = {}
         self._worker_roles: dict[str, str] = {}
         self._worker_gpus: dict[str, int] = {}
         self._role_worker_gpus: dict[str, int] = {}
 
-    def _gpu_readings(self) -> list[GpuReading]:
+    def _gpu_readings(self, name: str) -> list[GpuReading]:
+        host = self._hosts[name]
         try:
             # The caps are static: read them once, not every interval.
-            if self._vendor is AMD and self._amd_limits is None:
-                self._amd_limits = amd_power_limits(self._host)
-            return gpu_readings(self._host, self._vendor, self._amd_limits)
+            if self._vendor is AMD and name not in self._amd_limits:
+                self._amd_limits[name] = amd_power_limits(host)
+            readings = gpu_readings(host, self._vendor, self._amd_limits.get(name))
         except PowerReadingUnavailable as exc:
-            self._errors.setdefault("gpu", str(exc))
+            self._note("gpu", name, exc)
             return []
+        return [replace(reading, host=name) for reading in readings]
 
     def _worker_reading(self, url: str) -> WorkerReading | None:
         try:
@@ -306,27 +327,38 @@ class PowerSampler:
             self._errors.setdefault("metrics", f"vLLM metrics: {exc}")
             return None
 
-    def _server_watts(self) -> float | None:
+    def _server_watts(self, name: str) -> float | None:
         try:
-            return server_power_watts(self._host)
+            return server_power_watts(self._hosts[name])
         except PowerReadingUnavailable as exc:
-            self._errors.setdefault("server", str(exc))
+            self._note("server", name, exc)
             return None
+
+    def _note(self, kind: str, name: str, exc: Exception) -> None:
+        """The first failure of each *kind* of reading on host *name*, as the report shows it."""
+        self._errors.setdefault(f"{kind} {name}", f"{name}: {exc}" if name else str(exc))
 
     def _sample(self) -> None:
         """One sample, its readings taken at once so a slow one does not hold up the others."""
         self._samples += 1
         seconds = time.monotonic() - self._started
-        with ThreadPoolExecutor(max_workers=2 + len(self._metrics_urls), thread_name_prefix="power-reading") as pool:
-            gpus = pool.submit(self._gpu_readings)
-            server = pool.submit(self._server_watts) if self._server else None
+        threads = len(self._hosts) * (2 if self._server else 1) + len(self._metrics_urls)
+        with ThreadPoolExecutor(max_workers=threads, thread_name_prefix="power-reading") as pool:
+            gpus = {name: pool.submit(self._gpu_readings, name) for name in self._hosts}
+            servers = [pool.submit(self._server_watts, name) for name in self._hosts] if self._server else []
             workers = [pool.submit(self._worker_reading, url) for url in self._metrics_urls]
-            readings = gpus.result()
+            by_host = {name: future.result() for name, future in gpus.items()}
+            readings = [reading for host_readings in by_host.values() for reading in host_readings]
             worker_readings = [reading for future in workers if (reading := future.result()) is not None]
-            watts = server.result() if server is not None else None
-        if readings:
-            self._gpu_count = len(readings)
-            self._limits = [reading.limit_w for reading in readings if reading.limit_w is not None]
+            server_watts = [future.result() for future in servers]
+        # A server total only where every host was read, so that a missed host does not pass as a drop in power
+        watts = sum(server_watts) if server_watts and None not in server_watts else None
+        # Each host's GPUs as most read, and its caps as last read, so that a host missed in the last
+        # sample still counts
+        for name, host_readings in by_host.items():
+            self._gpu_counts[name] = max(self._gpu_counts.get(name, 0), len(host_readings))
+            if host_readings:
+                self._limits[name] = [reading.limit_w for reading in host_readings if reading.limit_w is not None]
         if readings or worker_readings:
             self._timeline.append(GpuSample(seconds, tuple(readings), tuple(worker_readings)))
         if watts is not None:
@@ -344,21 +376,27 @@ class PowerSampler:
     def start(self, workers: Sequence[VllmWorker] = (), metrics_urls: Sequence[str] | None = None) -> None:
         """
         Sample afresh until :meth:`stop`, reading each of the vLLM *workers*' metrics too, or those
-        at *metrics_urls* when given, such as workers on other hosts.
+        at *metrics_urls* when given, such as workers on other hosts. Among several hosts, a worker
+        with an address runs on the host of its hostname, any other on *host*.
         """
         self._metrics_urls = (
             tuple(metrics_urls) if metrics_urls is not None else tuple(f"{worker.url}/metrics" for worker in workers)
         )
         read = {urlsplit(url).netloc for url in self._metrics_urls}
-        self._gpu_roles = {gpu: worker.role for worker in workers for gpu in worker.gpus}
+        # One host's GPUs go unnamed, as its readings do
+        self._gpu_roles = {
+            _gpu_label(worker.host_of(self._own) if self._own else "", gpu): worker.role
+            for worker in workers
+            for gpu in worker.gpus
+        }
         known = {netloc: worker for worker in workers if (netloc := urlsplit(worker.url).netloc) in read}
         self._worker_roles = {netloc: worker.role for netloc, worker in known.items()}
         self._worker_gpus = {netloc: len(worker.gpus) for netloc, worker in known.items()}
         self._role_worker_gpus = {worker.role: len(worker.gpus) for worker in workers}
         self._stop.clear()
         self._started = time.monotonic()
-        self._timeline, self._limits, self._wall, self._errors = [], [], [], {}
-        self._gpu_count = self._samples = 0
+        self._timeline, self._limits, self._wall, self._errors = [], {}, [], {}
+        self._gpu_counts, self._samples = {}, 0
         self._thread = threading.Thread(target=self._run, name="power-sampler", daemon=True)
         self._thread.start()
 
@@ -370,8 +408,10 @@ class PowerSampler:
         busy = [m for sample in self._timeline if (m := _mean(gpu.busy_pct for gpu in sample.gpus)) is not None]
         return PowerSummary(
             samples=self._samples,
-            gpu_count=self._gpu_count,
-            gpu_limit_w=statistics.mean(self._limits) if self._limits else None,
+            gpu_count=sum(self._gpu_counts.values()),
+            gpu_limit_w=statistics.mean(limits)
+            if (limits := [w for caps in self._limits.values() for w in caps])
+            else None,
             gpu_avg_w=statistics.mean(power) if power else None,
             gpu_max_w=max(power) if power else None,
             gpu_busy_avg_pct=statistics.mean(busy) if busy else None,
