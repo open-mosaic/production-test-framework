@@ -4,12 +4,15 @@
 """Unit tests for reading vLLM workers' KV cache metrics and charting them over a run."""
 
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
 
 import pytest
 import requests
 
 from production_test_framework.agentx.power import GpuReading, GpuSample, PowerSampler, PowerSummary
+from production_test_framework.agentx.server_metrics import mooncake_store_stats, worker_kv_stats
 from production_test_framework.reporting.power import (
     TRANSFER_RATE_CAPTION,
     _transfer_rate_lines,
@@ -20,6 +23,7 @@ from production_test_framework.reporting.power import (
 )
 from production_test_framework.vllm.metrics import (
     MetricsUnavailable,
+    ServerMetricsRecorder,
     StoreTransfers,
     WorkerReading,
     metric_values,
@@ -330,3 +334,195 @@ class TestStoreTransfers:
         assert self._since(_response(text), _response(METRICS)) is None
         assert self._since(_response(text), _response(status=503)) is None
         assert self._since(_response(status=503), _response(text)) is None
+
+
+def _worker_text(usage: float, cached: float, preempted: float, transfers: float, store: str = "") -> str:
+    return f"""# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{{engine="0",model_name="m"}} {usage}
+# TYPE vllm:prompt_tokens_by_source counter
+vllm:prompt_tokens_by_source_total{{engine="0",source="local_cache_hit"}} {cached}
+vllm:prompt_tokens_by_source_created{{engine="0",source="local_cache_hit"}} 1.7e9
+vllm:prompt_tokens_by_source_total{{engine="0",source="local_compute"}} 100.0
+# TYPE vllm:num_preemptions counter
+vllm:num_preemptions_total{{engine="0"}} {preempted}
+# TYPE vllm:nixl_xfer_time_seconds histogram
+vllm:nixl_xfer_time_seconds_bucket{{engine="0",le="0.1"}} {transfers}
+vllm:nixl_xfer_time_seconds_bucket{{engine="0",le="+Inf"}} {transfers}
+vllm:nixl_xfer_time_seconds_count{{engine="0"}} {transfers}
+vllm:nixl_xfer_time_seconds_sum{{engine="0"}} {transfers / 20}
+{store}"""
+
+
+MASTER_TEXT = """# TYPE master_total_capacity_bytes gauge
+master_total_capacity_bytes 1e11
+# TYPE master_allocated_bytes gauge
+master_allocated_bytes {allocated}
+# TYPE master_batch_put_start_items_total counter
+master_batch_put_start_items_total {puts}
+# TYPE total_get_nums_ counter
+total_get_nums_ {gets}
+"""
+
+
+class TestServerMetricsRecorder:
+    WORKER = "http://node:8100/metrics"
+    MASTER = "http://store:9003/metrics"
+
+    def _record(self, texts: dict[str, list[str]], *actions: str) -> dict:
+        """What the recorder gives for *texts*, each server's answers in turn ("" for none), after *actions*."""
+
+        def get(url, timeout):
+            text = texts[url].pop(0)
+            return _response(text) if text else _response("", 503)
+
+        recorder = ServerMetricsRecorder([self.WORKER, self.MASTER], interval=3600)
+        with patch("production_test_framework.vllm.metrics.requests.Session.get", side_effect=get):
+            recorder.start()
+            for action in actions:
+                getattr(recorder, action)()
+            return recorder.stop()
+
+    def test_sums_up_a_run_as_aiperfs_export_does(self):
+        loaded = 'vllm:mooncake_store_operation_bytes_total{engine="0",operation="load_get"} 4e9\n'
+        store = f"# TYPE vllm:mooncake_store_operation_bytes counter\n{loaded}"
+        metrics = self._record(
+            {
+                self.WORKER: [
+                    _worker_text(0.1, 50, 2, 10),
+                    _worker_text(0.5, 80, 2, 30),
+                    _worker_text(0.9, 250, 5, 40, store),
+                ],
+                self.MASTER: [
+                    MASTER_TEXT.format(allocated=1e10, puts=100, gets=7),
+                    MASTER_TEXT.format(allocated=3e10, puts=600, gets=57),
+                    MASTER_TEXT.format(allocated=2e10, puts=1000, gets=107),
+                ],
+            },
+            "read",
+        )
+        (usage,) = metrics["vllm:kv_cache_usage_perc"]["series"]
+        assert usage["endpoint_url"] == self.WORKER and usage["labels"] == {"engine": "0", "model_name": "m"}
+        assert usage["stats"] == {"avg": pytest.approx(0.5), "p90": pytest.approx(0.82), "max": 0.9}
+        sources = {
+            s["labels"]["source"]: s["stats"]["total"] for s in metrics["vllm:prompt_tokens_by_source"]["series"]
+        }
+        assert sources == {"local_cache_hit": 200.0, "local_compute": 0.0}
+        (transfers,) = metrics["vllm:nixl_xfer_time_seconds"]["series"]
+        assert transfers["stats"] == {"count": 30.0, "sum": 1.5} and transfers["buckets"] == {"0.1": 30.0, "+Inf": 30.0}
+        # A series a worker adds during the run counts from 0
+        assert metrics["vllm:mooncake_store_operation_bytes"]["series"][0]["stats"] == {"total": 4e9}
+
+        (worker,) = worker_kv_stats(metrics)
+        assert worker.store_counts_exact
+        assert (worker.endpoint, worker.cached_tokens, worker.preemptions, worker.store_loaded_bytes) == (
+            "node:8100",
+            200.0,
+            3,
+            4e9,
+        )
+        assert (worker.usage_avg_pct, worker.usage_max_pct) == (pytest.approx(50.0), 90.0)
+        store_stats = mooncake_store_stats(metrics)
+        assert (store_stats.capacity_bytes, store_stats.allocated_avg_bytes, store_stats.allocated_max_bytes) == (
+            1e11,
+            2e10,
+            3e10,
+        )
+        assert (store_stats.puts_started, store_stats.gets) == (900.0, 100.0)
+
+    def test_a_server_that_never_answers_has_no_series(self):
+        metrics = self._record({self.WORKER: [_worker_text(0.1, 0, 0, 0)] * 2, self.MASTER: ["", ""]})
+        assert "master_total_capacity_bytes" not in metrics and mooncake_store_stats(metrics) is None
+        assert [w.endpoint for w in worker_kv_stats(metrics)] == ["node:8100"]
+
+    def test_a_counter_that_restarts_counts_from_0(self):
+        metrics = self._record(
+            {self.WORKER: [_worker_text(0.1, 500, 9, 0), _worker_text(0.1, 30, 1, 0)], self.MASTER: ["", ""]}
+        )
+        assert worker_kv_stats(metrics)[0].preemptions == 1
+
+    def test_stopping_a_recorder_never_started_gives_nothing(self):
+        assert ServerMetricsRecorder([self.WORKER]).stop() == {}
+
+    def test_a_restart_restarts_the_whole_series_at_once(self):
+        # Between reads 2 and 3 the worker restarted: its sum fell, but its count is back above the last read's
+        texts = [_worker_text(0.1, 0, 0, transfers) for transfers in (10, 20, 25, 30)]
+        texts[2] = texts[2].replace('_sum{engine="0"} 1.25', '_sum{engine="0"} 0.5')
+        metrics = self._record({self.WORKER: texts, self.MASTER: [""] * 4}, "read", "read")
+        (transfers,) = metrics["vllm:nixl_xfer_time_seconds"]["series"]
+        # 10 before the restart, all 25 at it, then 5 more; likewise the sum: 0.5, 0.5, then 1.0
+        assert transfers["stats"] == {"count": 40.0, "sum": 0.5 + 0.5 + 1.0}
+        assert transfers["buckets"] == {"0.1": 40.0, "+Inf": 40.0}
+
+    def test_a_server_that_misses_the_start_counts_from_its_first_answer(self, caplog):
+        store = "# TYPE vllm:mooncake_store_operation_bytes counter\n" + (
+            'vllm:mooncake_store_operation_bytes_total{{engine="0",operation="load_get"}} {}\n'
+        )
+        late = [_worker_text(0.1, 30, 2, 0, store.format(1e9)), _worker_text(0.1, 50, 3, 0, store.format(4e9))]
+        metrics = self._record({self.WORKER: ["", *late], self.MASTER: [""] * 3}, "read")
+        (worker,) = worker_kv_stats(metrics)
+        # What it counted before its first answer is left out, so its store counts are not exact
+        assert (worker.cached_tokens, worker.preemptions, worker.store_loaded_bytes) == (20.0, 1, 3e9)
+        assert worker.store_counts_exact is False
+        assert "did not answer at the start" in caplog.text
+
+    def test_gauges_read_before_begin_gauges_are_left_out(self):
+        usages = (0.0, 0.0, 0.6, 0.8)
+        texts = [_worker_text(usage, 0, 0, 0) for usage in usages]
+        metrics = self._record({self.WORKER: texts, self.MASTER: [""] * 4}, "read", "begin_gauges", "read")
+        (usage,) = metrics["vllm:kv_cache_usage_perc"]["series"]
+        assert usage["stats"]["avg"] == pytest.approx(0.7) and usage["stats"]["max"] == 0.8
+
+    def test_each_server_is_read_on_its_own_session_at_each_intervals_mark(self):
+        sessions = {}
+
+        def get(session, url, timeout):
+            sessions.setdefault(url, set()).add(id(session))
+            return _response(_worker_text(0.1, 0, 0, 0))
+
+        recorder = ServerMetricsRecorder([self.WORKER, self.MASTER], interval=0.01)
+        with patch("production_test_framework.vllm.metrics.requests.Session.get", autospec=True, side_effect=get):
+            recorder.start()
+            threading.Event().wait(0.1)
+            metrics = recorder.stop()
+        assert [len(ids) for ids in sessions.values()] == [1, 1] and len(set().union(*sessions.values())) == 2
+        (usage, _) = metrics["vllm:kv_cache_usage_perc"]["series"]
+        assert usage["stats"]["max"] == 0.1
+
+    def test_a_second_start_or_a_failed_one_leaves_no_threads_or_sessions(self):
+        recorder = ServerMetricsRecorder([self.WORKER], interval=3600)
+        with patch("production_test_framework.vllm.metrics.requests.Session.get", return_value=_response()):
+            recorder.start()
+            first = recorder._pool
+            recorder.start()
+            assert first._shutdown and recorder._pool is not first
+            recorder.stop()
+        assert (recorder._pool, recorder._thread, recorder._sessions) == (None, None, {})
+        with (
+            patch("production_test_framework.vllm.metrics.requests.Session.get", side_effect=KeyboardInterrupt),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            recorder.start()
+        assert (recorder._pool, recorder._thread, recorder._sessions) == (None, None, {})
+        assert recorder.stop() == {}
+
+    def test_closing_reads_no_more(self):
+        recorder = ServerMetricsRecorder([self.WORKER], interval=3600)
+        with patch("production_test_framework.vllm.metrics.requests.Session.get", return_value=_response()) as get:
+            recorder.start()
+            recorder.close()
+            assert get.call_count == 1 and recorder.stop() == {}
+
+    def test_a_read_left_over_from_an_earlier_run_keeps_nothing(self):
+        recorder = ServerMetricsRecorder([self.WORKER], interval=3600)
+        text = _response(_worker_text(0.1, 0, 0, 0))
+        with patch("production_test_framework.vllm.metrics.requests.Session.get", return_value=text) as get:
+            recorder.start()
+            stale = recorder._pool
+            recorder.start()
+            with ThreadPoolExecutor(1) as other:
+                recorder._read_with(other)
+            # Read, but not kept: each gauge has the new run's one read
+            assert get.call_count == 3 and {len(reads) for reads in recorder._gauges.values()} == {1}
+            # A thread of the earlier run ends at its next mark: its pool is shut down
+            recorder._run(time.monotonic() - 3600, stale, threading.Event())
+            recorder.close()

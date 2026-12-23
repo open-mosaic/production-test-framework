@@ -35,6 +35,7 @@ __all__ = [
     "gpu_overhead_bytes",
     "gpu_shortfall",
     "kv_cache_advice",
+    "kv_room_bytes",
     "model_footprint",
     "rope_override_problem",
 ]
@@ -210,6 +211,18 @@ def disk_shortfall(footprint: ModelFootprint, cache_dir: Path | str, free_bytes:
     )
 
 
+def kv_room_bytes(
+    footprint: ModelFootprint,
+    *,
+    gpu_bytes: int,
+    tensor_parallel: int,
+    memory_utilization: float,
+    overhead_bytes: int = GPU_OVERHEAD_BYTES,
+) -> float:
+    """What each GPU's usable memory leaves for the KV cache after its share of the weights and *overhead_bytes*."""
+    return gpu_bytes * memory_utilization - footprint.weight_bytes / tensor_parallel - overhead_bytes
+
+
 def gpu_shortfall(
     footprint: ModelFootprint,
     *,
@@ -228,7 +241,13 @@ def gpu_shortfall(
     """
     usable = gpu_bytes * memory_utilization
     weights = footprint.weight_bytes / tensor_parallel
-    kv_room = usable - weights - overhead_bytes
+    kv_room = kv_room_bytes(
+        footprint,
+        gpu_bytes=gpu_bytes,
+        tensor_parallel=tensor_parallel,
+        memory_utilization=memory_utilization,
+        overhead_bytes=overhead_bytes,
+    )
     shape = (
         f"{footprint.repo} on {worker}: each of its {tensor_parallel} GPU(s) has {_gib(gpu_bytes)}, "
         f"{memory_utilization:.0%} of it usable ({_gib(usable)})"

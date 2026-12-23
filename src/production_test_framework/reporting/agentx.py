@@ -13,7 +13,7 @@ from typing import Any
 
 from ..agentx.gpu_economics import ECONOMICS_METRICS, SYSTEM_QUERY, X_AXIS_METRICS, EconomicsInputs, economics_metrics
 from ..agentx.power import PowerSummary
-from ..agentx.server_metrics import mooncake_store_stats, worker_kv_stats
+from ..agentx.server_metrics import worker_kv_stats
 from ..vllm.metrics import StoreTransfers
 from ..workload.agentx_workload import AgentxResult, AgentxWorkload
 from ..workload.mooncake_workload import ExpectedHitRate
@@ -22,7 +22,7 @@ from .cached_tokens import report_cached_ttft
 from .charts import latency_percentile_figure, scatter_figure
 from .environment import benchmark_option_rows, display_path
 from .formatting import convert_time, format_cell, format_duration, format_for_unit, format_number
-from .kv_cache import report_kv_cache, worker_roles
+from .kv_cache import report_server_kv_cache, worker_roles
 from .power import report_power
 from .sessions import aiperf_session_latency, session_figure, session_rows
 from .ttft_split import report_ttft_split
@@ -481,6 +481,7 @@ def report_agentx_result(
     run_label: str = "this run",
     store_transfers: Sequence[StoreTransfers] | None = None,
     expected_hits: Callable[..., ExpectedHitRate] | None = None,
+    cpu_offload: bool = False,
 ) -> None:
     """
     Write *result* into *reporter*: the result tables, power and KV cache use, then the figures.
@@ -489,7 +490,8 @@ def report_agentx_result(
     with one point per *history* run, ``(label, scored aggregate)``, besides this one, labelled
     *run_label*. *store_transfers* is what each worker moved to and from a Mooncake store in the run;
     without it, the store's table uses aiperf's counts. *expected_hits* estimates the prefix cache hit
-    rate of the requests replayed for given cache sizes.
+    rate of the requests replayed for given cache sizes. *cpu_offload* says the workers offloaded
+    their KV cache to host memory.
     """
     name = workload.workload_name
     match result.result:
@@ -500,18 +502,15 @@ def report_agentx_result(
             if sessions:
                 reporter.table(["measure", "value", "unit"], session_rows(sessions), title=f"{name} sessions", left={2})
             report_power(reporter, power)
-            workers = worker_kv_stats(agentx.artifact_dir)
-            roles = power.worker_roles if power else None
-            report_kv_cache(
+            workers = report_server_kv_cache(
                 reporter,
-                workers,
-                roles,
-                mooncake_store_stats(agentx.artifact_dir),
-                power.role_worker_gpus if power else None,
-                store_transfers,
-                expected_hits,
-                worker_gpus=power.worker_gpus if power else None,
+                agentx.artifact_dir,
+                power,
+                store_transfers=store_transfers,
+                expected_hits=expected_hits,
+                cpu_offload=cpu_offload,
             )
+            roles = power.worker_roles if power else None
             report_ttft_split(reporter, workers, roles, agentx.metrics.get("time_to_first_token"))
             if workload.prefix_block_tokens:
                 report_cached_ttft(reporter, agentx.artifact_dir / PROFILE_EXPORT_FILE, workload.prefix_block_tokens)

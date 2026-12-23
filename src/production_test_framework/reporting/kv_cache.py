@@ -2,15 +2,24 @@
 # Copyright (c) 2026 Delos Data, Inc.
 """
 Report each vLLM worker's KV cache usage, where its prompt tokens came from and its preemptions,
-NIXL KV cache transfers, and the Mooncake store the workers share if any, during a run.
+NIXL KV cache transfers, and the Mooncake store the workers share or their CPU offload if any, during a run.
 """
 
 import logging
 import math
 import statistics
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
 
-from ..agentx.server_metrics import MooncakeStoreStats, WorkerKvStats
+from ..agentx.power import PowerSummary
+from ..agentx.server_metrics import (
+    MooncakeStoreStats,
+    WorkerKvStats,
+    mooncake_store_stats,
+    read_server_metrics,
+    worker_kv_stats,
+)
 from ..vllm.metrics import StoreTransfers
 from ..workload.mooncake_workload import ExpectedHitRate
 from .formatting import format_number
@@ -24,6 +33,7 @@ __all__ = [
     "nixl_mode",
     "prefix_hit_rows",
     "report_kv_cache",
+    "report_server_kv_cache",
     "worker_roles",
 ]
 
@@ -51,8 +61,8 @@ TRANSFER_CAPTION = (
 
 HIT_RATE_TITLE = "KV cache hit rate by role"
 HIT_RATE_CAPTION = (
-    "Shares of each role's prompt tokens. The store hit rate is the share of the tokens a prefill worker did "
-    "not have in its own prefix cache that the Mooncake store had. On decode the KV cache comes from prefill, "
+    "Shares of each role's prompt tokens. The {tier} hit rate is the share of the tokens a prefill worker did "
+    "not have in its own prefix cache that {source}. On decode the KV cache comes from prefill, "
     "so it is the P to D handoff and not a cache hit."
 )
 
@@ -66,6 +76,17 @@ PREFIX_HIT_CAPTION = (
     "time: a busy server starts requests before the blocks they share are cached, which lowers the hit rate or "
     "moves hits from the GPU cache to the store."
 )
+#: How the hit rate tables name a Mooncake store and CPU offload, the KV cache beyond the GPU's
+STORE_TIER = {"tier": "store", "source": "the Mooncake store had", "column": "Mooncake store %", "note": ""}
+CPU_OFFLOAD_TIER = {
+    "tier": "CPU offload",
+    "source": "it loaded from its own host memory (vLLM's OffloadingConnector)",
+    "column": "CPU offload %",
+    "note": (
+        " With CPU offload, its column is what the workers loaded from their host memory. The setup does not model "
+        "CPU offload, so it has no CPU offload share or total."
+    ),
+}
 
 HANDOFF_TITLE = "P to D handoff"
 HANDOFF_CAPTION = (
@@ -193,8 +214,11 @@ def _share(part: float, whole: float) -> str:
     return f"{100 * part / whole:.1f}" if whole > 0 else "-"
 
 
-def hit_rate_rows(stats: Sequence[WorkerKvStats], roles: Mapping[str, str], store: bool) -> list[list[str]]:
-    """``(role, prompt tokens, prefix cache, store hit rate, P to D handoff, computed)`` for each role in *roles*."""
+def hit_rate_rows(stats: Sequence[WorkerKvStats], roles: Mapping[str, str], tier: bool) -> list[list[str]]:
+    """
+    ``(role, prompt tokens, prefix cache, tier hit rate, P to D handoff, computed)`` for each role
+    in *roles*, where *tier* says the workers had a KV cache beyond the GPU's: a store or CPU offload.
+    """
     rows = []
     for role in dict.fromkeys(roles[w.endpoint] for w in stats if w.endpoint in roles):
         workers = [w for w in stats if roles.get(w.endpoint) == role]
@@ -207,7 +231,7 @@ def hit_rate_rows(stats: Sequence[WorkerKvStats], roles: Mapping[str, str], stor
         if decode:
             hit = "-"
         else:
-            hit = _share(transferred, transferred + computed) if store else "no store"
+            hit = _share(transferred, transferred + computed) if tier else "no store"
         rows.append(
             [
                 role,
@@ -226,16 +250,18 @@ def prefix_hit_rows(
     expected: Callable[..., ExpectedHitRate],
     store: MooncakeStoreStats | None = None,
     gpus_per_worker: int | None = None,
+    tier: bool = False,
 ) -> list[list[str]]:
     """
     ``(case, GPU cache %, store %, total %)`` of the prompt tokens of *stats*, the workers that
     prefill: what *expected*, :func:`expected_hit_rate` of the requests replayed, gives for an
     unlimited cache and for the workers' and *store*'s sizes, then what was measured. Without the
-    sizes there is no row for them.
+    sizes there is no row for them. *tier* says the workers had a KV cache beyond the GPU's: the
+    store's column is what they loaded from it, which the setup's row models for a *store* alone.
     """
 
     def row(name: str, gpu: float | None, stored: float | None, total: float | None) -> list[str]:
-        cells = (gpu, stored if store is not None else None, total)
+        cells = (gpu, stored if store is not None or tier else None, total)
         return [name, *(_pct(None if value is None else 100 * value) for value in cells)]
 
     unlimited = expected(prefill_workers=1, gpu_cache_tokens=math.inf)
@@ -253,7 +279,9 @@ def prefix_hit_rows(
         sizes = f"{len(stats)} x {statistics.mean(caches):,.0f} tokens on GPU"
         if store is not None:
             sizes += f", {store_tokens:,.0f} in the store"
-        rows.append(row(f"expected, this setup ({sizes})", setup.gpu, setup.store, setup.total))
+        # A tier without a store is CPU offload, which the setup does not model
+        beyond_gpu = (None, None) if tier and store is None else (setup.store, setup.total)
+        rows.append(row(f"expected, this setup ({sizes})", setup.gpu, *beyond_gpu))
     cached, stored = sum(w.cached_tokens for w in stats), sum(w.transferred_tokens for w in stats)
     if total := cached + stored + sum(w.computed_tokens for w in stats):
         rows.append(row("measured", cached / total, stored / total, (cached + stored) / total))
@@ -321,10 +349,12 @@ def mooncake_store_rows(
     store: MooncakeStoreStats,
     stats: Sequence[WorkerKvStats] = (),
     transfers: Sequence[StoreTransfers] | None = None,
+    exact: bool = False,
 ) -> list[list[str]]:
     """
     *store*'s figures, then what the workers loaded and saved, as ``(measure, value, unit)``: from
-    *transfers*, which is exact, else from *stats*.
+    *transfers*, else from *stats*. *exact* says those are what the run added; else a failure counted
+    is one at least.
     """
     workers = stats if transfers is None else transfers
 
@@ -362,7 +392,7 @@ def mooncake_store_rows(
         if spent > 0:
             rows += [[name, f"{total / 1e9:,.1f}", "GB"], [f"{name}, rate", f"{total / spent / 1e9:.2f}", "GB/s"]]
         failures = sum(getattr(w, failed) for w in workers)
-        if transfers is not None:
+        if exact:
             rows.append([f"{name}, failed", f"{failures:,}", "operations"])
         elif failures:
             rows.append([f"{name}, failed", f"at least {failures:,}", "operations"])
@@ -378,10 +408,12 @@ def report_kv_cache(
     store_transfers: Sequence[StoreTransfers] | None = None,
     expected_hits: Callable[..., ExpectedHitRate] | None = None,
     worker_gpus: Mapping[str, int] | None = None,
+    cpu_offload: bool = False,
 ) -> None:
     """
     The KV cache usage table; for a disaggregated run, the hit rate by role, the transfers and the P
-    to D handoff; and a Mooncake *store*'s. Nothing without *stats* or *store*.
+    to D handoff; and a Mooncake *store*'s. Nothing without *stats* or *store*. *cpu_offload* says
+    the workers offloaded their KV cache to host memory, which the hit rates name in place of a store.
     *roles* maps a worker's ``host:port`` to its role, shown in its own column when the run is
     disaggregated; see :func:`worker_roles` for those it leaves out. *store_transfers* is what the
     workers loaded and saved, where it was read before and after the run. *role_worker_gpus* is each
@@ -400,24 +432,27 @@ def report_kv_cache(
             title=USAGE_TITLE,
         )
         reporter.note(USAGE_CAPTION + (EXPIRED_CAPTION if expiry else ""))
-    if rates := hit_rate_rows(stats, roles or {w.endpoint: "server" for w in stats if store}, store is not None):
+    names = CPU_OFFLOAD_TIER if cpu_offload else STORE_TIER
+    tier = store is not None or cpu_offload
+    if rates := hit_rate_rows(stats, roles or {w.endpoint: "server" for w in stats if tier}, tier):
+        hit = f"{names['tier']} hit rate %"
         reporter.table(
-            ["role", "prompt tokens", "prefix cache %", "store hit rate %", "P to D handoff %", "computed %"],
+            ["role", "prompt tokens", "prefix cache %", hit, "P to D handoff %", "computed %"],
             rates,
             title=HIT_RATE_TITLE,
         )
-        reporter.note(HIT_RATE_CAPTION)
+        reporter.note(HIT_RATE_CAPTION.format(**names))
     prefill = [w for w in stats if roles.get(w.endpoint) != "decode"]
     if expected_hits is not None and prefill:
         per_worker = role_worker_gpus.get("prefill" if roles else "server")
         try:
-            hits = prefix_hit_rows(prefill, expected_hits, store, per_worker)
+            hits = prefix_hit_rows(prefill, expected_hits, store, per_worker, tier)
         except (OSError, ValueError) as exc:
             _log.warning("Could not estimate the prefix cache hit rate: %s", exc)
             reporter.note(f"{PREFIX_HIT_TITLE}: not estimated, since the trace could not be read ({exc}).")
         else:
-            reporter.table(["", "GPU cache %", "Mooncake store %", "total %"], hits, title=PREFIX_HIT_TITLE)
-            reporter.note(PREFIX_HIT_CAPTION)
+            reporter.table(["", "GPU cache %", names["column"], "total %"], hits, title=PREFIX_HIT_TITLE)
+            reporter.note(PREFIX_HIT_CAPTION + names["note"])
     if transfers := kv_transfer_rows(stats, roles):
         reporter.table(
             [*worker, "transfers", "GB moved", "summed transfer time (s)", "GB/s per transfer", "failed"],
@@ -430,6 +465,37 @@ def report_kv_cache(
         reporter.note(HANDOFF_CAPTION)
     if store is None:
         return
-    rows = mooncake_store_rows(store, stats, store_transfers)
+    counted = [w.store_counts_exact for w in stats if w.store_counts_exact is not None]
+    exact = store_transfers is not None or (bool(counted) and all(counted))
+    rows = mooncake_store_rows(store, stats, store_transfers, exact)
     reporter.table(["measure", "value", "unit"], rows, title=STORE_TITLE, left={2})
-    reporter.note(STORE_CAPTION if store_transfers is not None else STORE_CAPTION + STORE_FIRST_CAPTION)
+    reporter.note(STORE_CAPTION if exact else STORE_CAPTION + STORE_FIRST_CAPTION)
+
+
+def report_server_kv_cache(
+    reporter,
+    metrics: Path | Mapping[str, Any],
+    power: PowerSummary | None = None,
+    store_transfers: Sequence[StoreTransfers] | None = None,
+    expected_hits: Callable[..., ExpectedHitRate] | None = None,
+    cpu_offload: bool = False,
+) -> list[WorkerKvStats]:
+    """
+    :func:`report_kv_cache` for the workers and the Mooncake store in *metrics*: an artifact directory
+    with aiperf's server metrics export, or what a ``ServerMetricsRecorder`` read. *power* gives each
+    worker's role and GPUs, as its sampler noted them. The workers' figures, for further tables.
+    """
+    metrics = read_server_metrics(metrics)
+    workers = worker_kv_stats(metrics)
+    report_kv_cache(
+        reporter,
+        workers,
+        power.worker_roles if power else None,
+        mooncake_store_stats(metrics),
+        power.role_worker_gpus if power else None,
+        store_transfers,
+        expected_hits,
+        worker_gpus=power.worker_gpus if power else None,
+        cpu_offload=cpu_offload,
+    )
+    return workers

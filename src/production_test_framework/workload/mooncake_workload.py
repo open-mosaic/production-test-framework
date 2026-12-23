@@ -15,7 +15,6 @@ AgentX's. :func:`trace_window` counts what a window of it replays on a server, a
 caches and a Mooncake store of given sizes hit.
 """
 
-import itertools
 import json
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator
@@ -45,6 +44,8 @@ __all__ = [
     "ExpectedHitRate",
     "TraceWindow",
     "expected_hit_rate",
+    "prefill_hits",
+    "replayed_requests",
     "trace_window",
 ]
 
@@ -220,6 +221,55 @@ class _LruBlocks:
                 self.blocks.popitem(last=False)
 
 
+def replayed_requests(
+    trace: Path, start_ms: int = 0, end_ms: int | None = None, max_isl: int | None = None
+) -> Iterator[dict[str, Any]]:
+    """The requests :func:`trace_window` counts as replayed, in the trace's order."""
+    return (r for r in _requests(trace) if _arrives(r, start_ms, end_ms) and _fits(r, max_isl))
+
+
+def prefill_hits(
+    requests: Iterable[dict[str, Any]],
+    *,
+    prefill_workers: int,
+    gpu_cache_tokens: float,
+    store_cache_tokens: float = 0,
+    block_tokens: int = BLOCK_TOKENS,
+) -> Iterator[tuple[dict[str, Any], int, int]]:
+    """
+    Each of *requests*, and the tokens its prompt starts with that the prefill worker a round robin
+    router sends it to finds in its GPUs' cache, then in them or the store, as
+    :func:`expected_hit_rate` says. Raises ValueError as it does.
+    """
+    if prefill_workers < 1 or gpu_cache_tokens < 0 or store_cache_tokens < 0:
+        raise ValueError("a prefix cache hit replay needs at least 1 prefill worker, and no negative cache size")
+    return _prefill_hits(requests, prefill_workers, gpu_cache_tokens, store_cache_tokens, block_tokens)
+
+
+def _prefill_hits(
+    requests: Iterable[dict[str, Any]],
+    prefill_workers: int,
+    gpu_cache_tokens: float,
+    store_cache_tokens: float,
+    block_tokens: int,
+) -> Iterator[tuple[dict[str, Any], int, int]]:
+    gpus = [_LruBlocks(gpu_cache_tokens / block_tokens) for _ in range(prefill_workers)]
+    limit = HIGH_WATERMARK * store_cache_tokens / block_tokens
+    store = _LruBlocks(limit, keep=limit * (1 - EVICTION_RATIO))
+    for index, request in enumerate(requests):
+        length = int(request["input_length"])
+        gpu = gpus[index % prefill_workers]
+        blocks = request.get("hash_ids") or []
+        in_gpu = gpu.leading(blocks)
+        in_store = store.leading(blocks, in_gpu)
+        # The last block is seldom full, and vLLM always computes a prompt's last token
+        gpu_tokens, cached_tokens = (max(0, min(n * block_tokens, length - 1)) for n in (in_gpu, in_store))
+        # vLLM evicts a prompt's last blocks before its first; the store, the first it was sent
+        gpu.add(reversed(blocks))
+        store.add(blocks)
+        yield request, gpu_tokens, cached_tokens
+
+
 def expected_hit_rate(
     trace: Path,
     start_ms: int = 0,
@@ -243,28 +293,18 @@ def expected_hit_rate(
     the blocks read in the last lease. Raises OSError or ValueError for an unreadable trace, and
     ValueError for no prefill worker or a negative size.
     """
-    if prefill_workers < 1 or gpu_cache_tokens < 0 or store_cache_tokens < 0:
-        raise ValueError("expected_hit_rate needs at least 1 prefill worker, and no negative cache size")
-    gpus = itertools.cycle([_LruBlocks(gpu_cache_tokens / block_tokens) for _ in range(prefill_workers)])
-    limit = HIGH_WATERMARK * store_cache_tokens / block_tokens
-    store = _LruBlocks(limit, keep=limit * (1 - EVICTION_RATIO))
     rate = ExpectedHitRate()
-    for request in _requests(trace):
-        if not (_arrives(request, start_ms, end_ms) and _fits(request, max_isl)):
-            continue
-        length = int(request["input_length"])
-        gpu = next(gpus)
-        blocks = request.get("hash_ids") or []
-        in_gpu = gpu.leading(blocks)
-        in_store = store.leading(blocks, in_gpu)
-        # The last block is seldom full, and vLLM always computes a prompt's last token
-        gpu_tokens, cached_tokens = (max(0, min(n * block_tokens, length - 1)) for n in (in_gpu, in_store))
-        rate.prompt_tokens += length
+    hits = prefill_hits(
+        replayed_requests(trace, start_ms, end_ms, max_isl),
+        prefill_workers=prefill_workers,
+        gpu_cache_tokens=gpu_cache_tokens,
+        store_cache_tokens=store_cache_tokens,
+        block_tokens=block_tokens,
+    )
+    for request, gpu_tokens, cached_tokens in hits:
+        rate.prompt_tokens += int(request["input_length"])
         rate.gpu_tokens += gpu_tokens
         rate.store_tokens += cached_tokens - gpu_tokens
-        # vLLM evicts a prompt's last blocks before its first; the store, the first it was sent
-        gpu.add(reversed(blocks))
-        store.add(blocks)
     return rate
 
 
