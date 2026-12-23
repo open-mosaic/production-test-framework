@@ -235,6 +235,29 @@ def prometheus_series(
     return list(response.json().get("data") or [])
 
 
+def prometheus_metric_names(
+    port: int,
+    uid: str,
+    *,
+    auth: tuple[str, str],
+    timeout: int = QUERY_TIMEOUT_S,
+) -> set[str]:
+    """
+    Every metric name a Prometheus datasource holds.
+
+    Raises GrafanaError rather than returning an empty set, which a caller
+    comparing names against it would read as "nothing is stored".
+    """
+    path = "/api/v1/label/__name__/values"
+    response = datasource_proxy(port, uid, path, auth=auth, timeout=timeout)
+    if response.status_code != 200:
+        raise GrafanaError(f"GET {path} on datasource {uid!r} returned HTTP {response.status_code}")
+    try:
+        return set(response.json().get("data") or [])
+    except ValueError as error:
+        raise GrafanaError(f"GET {path} on datasource {uid!r} did not return JSON") from error
+
+
 # =============================================================================
 # Dashboards
 # =============================================================================
@@ -636,6 +659,55 @@ def run_panel_queries(
     if not queries:
         return None
     return query_datasource(port, queries, auth=auth, time_from=time_from, time_to=time_to, timeout=timeout)
+
+
+def _datasource_ref(value: Any) -> dict:
+    """A datasource reference as a dict, whether the dashboard wrote a dict or a bare uid."""
+    if isinstance(value, dict):
+        return value
+    return {"uid": str(value)} if value else {}
+
+
+def dashboard_exprs(spec: dict, datasource_type: str, *, uids: Iterable[str] = ()) -> list[str]:
+    """
+    The expression of every panel query that reads a datasource of one type.
+
+    A query naming its datasource only by uid counts when that uid is in uids.
+    """
+    uid_set = set(uids)
+    exprs: list[str] = []
+    for panel in dashboard_panels(spec):
+        for target in panel.targets:
+            expr = target.get("expr")
+            if not expr or target.get("hide"):
+                continue
+            ref = _datasource_ref(target.get("datasource")) or _datasource_ref(panel.datasource)
+            if ref.get("type") == datasource_type or (not ref.get("type") and ref.get("uid") in uid_set):
+                exprs.append(str(expr))
+    return exprs
+
+
+def alert_rule_exprs(
+    port: int,
+    datasource_uid: str,
+    *,
+    auth: tuple[str, str],
+    timeout: int = DEFAULT_TIMEOUT_S,
+) -> dict[str, list[str]]:
+    """
+    {rule title: expressions} for the alert rule queries that read one datasource.
+    """
+    rules = grafana_json(port, "/api/v1/provisioning/alert-rules", auth=auth, timeout=timeout)
+    exprs: dict[str, list[str]] = {}
+    for rule in rules or []:
+        found = [
+            str(query["model"]["expr"])
+            for query in rule.get("data") or []
+            if query.get("datasourceUid") == datasource_uid and (query.get("model") or {}).get("expr")
+        ]
+        if found:
+            exprs[str(rule.get("title") or rule.get("uid") or "")] = found
+    return exprs
 
 
 def datasource_has_data(
