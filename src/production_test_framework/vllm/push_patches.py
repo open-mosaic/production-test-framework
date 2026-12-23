@@ -16,13 +16,9 @@ vLLM and vllm-router images patched so NIXL push does not hang.
   The deployment patches only the default router image; one it is given runs as it is.
 """
 
-import hashlib
-import logging
-import os
-import re
 from pathlib import Path
 
-from production_test_framework.docker import docker_argv
+from production_test_framework.docker import BUILD_TIMEOUT, ImageBuildError, build_image
 from production_test_framework.host import Host
 
 __all__ = [
@@ -34,18 +30,11 @@ __all__ = [
     "push_router_image",
 ]
 
-_log = logging.getLogger(__name__)
-
 HEARTBEAT_PATCH_DIR = Path(__file__).parent / "push_heartbeat_patches"
 ROUTER_PATCH_DIR = Path(__file__).parent / "push_router_patches"
 
-#: Seconds allowed to build a patched image, which includes pulling its base and, for the router,
-#: compiling it.
-BUILD_TIMEOUT = 3600
-
-
-class PushPatchError(RuntimeError):
-    """A patched image could not be built."""
+#: A patched image could not be built
+PushPatchError = ImageBuildError
 
 
 def push_heartbeat_image(host: Host, base: str) -> str:
@@ -54,7 +43,7 @@ def push_heartbeat_image(host: Host, base: str) -> str:
     unless it is there already. Raises :class:`PushPatchError` when the build fails, as for a vLLM
     version with no patch.
     """
-    return _patched_image(host, base, "vllm-push-heartbeat", HEARTBEAT_PATCH_DIR, "NIXL push heartbeat", {})
+    return build_image(host, base, "vllm-push-heartbeat", HEARTBEAT_PATCH_DIR, "the NIXL push heartbeat patch", {})
 
 
 def push_router_image(host: Host, base: str) -> str:
@@ -64,31 +53,4 @@ def push_router_image(host: Host, base: str) -> str:
     already. Raises :class:`PushPatchError` when the build fails, as for a version with no patch.
     """
     ref = base.rsplit(":", 1)[1] if ":" in base.rsplit("/", 1)[-1] else "latest"
-    return _patched_image(host, base, "vllm-router-push", ROUTER_PATCH_DIR, "NIXL learning-turn", {"REF": ref})
-
-
-def _patched_image(host: Host, base: str, repository: str, patch_dir: Path, patch: str, args: dict[str, str]) -> str:
-    """
-    *base* built on *host* from *patch_dir*'s Dockerfile, unless it is there already. Its tag names
-    *base* and the patch files, so editing them builds it again.
-    """
-    files = {path.name: path.read_text() for path in sorted(patch_dir.iterdir()) if path.is_file()}
-    digest = hashlib.sha256(repr((base, sorted(files.items()))).encode()).hexdigest()[:12]
-    image = f"{repository}:{re.sub(r'[^A-Za-z0-9_.-]', '-', base)[:100]}-{digest}"
-    if host.run(docker_argv("image", "inspect", image)).success:
-        return image
-    _log.info("Building %s: %s with the %s patch", image, base, patch)
-    context = f"/tmp/{repository}-{digest}-{os.getpid()}"
-    try:
-        for name, text in files.items():
-            if not (written := host.write_file(f"{context}/{name}", text)).success:
-                raise PushPatchError(f"could not write {context}/{name} on {host}: {written.stderr}")
-        build_args = [arg for key, value in {"BASE": base, **args}.items() for arg in ("--build-arg", f"{key}={value}")]
-        built = host.run(docker_argv("build", *build_args, "-t", image, context), timeout=BUILD_TIMEOUT)
-    finally:
-        host.run(["rm", "-rf", context])
-    if not built.success:
-        # The legacy builder prints a step's output on stdout, BuildKit on stderr.
-        output = "\n".join([*built.stdout.splitlines()[-10:], *built.stderr.splitlines()[-10:]])
-        raise PushPatchError(f"could not build {base} with the {patch} patch:\n{output}")
-    return image
+    return build_image(host, base, "vllm-router-push", ROUTER_PATCH_DIR, "the NIXL learning-turn patch", {"REF": ref})

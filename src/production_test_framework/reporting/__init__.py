@@ -58,7 +58,7 @@ from .formatting import (
     render_table_html,
     render_table_markdown,
 )
-from .kv_cache import kv_cache_usage_rows, kv_transfer_rows, report_kv_cache
+from .kv_cache import kv_cache_usage_rows, kv_transfer_rows, report_kv_cache, report_server_kv_cache
 from .mlperf import report_mlperf_configuration, report_mlperf_result
 from .power import gpu_activity_figure, kv_cache_figure, power_summary_rows, report_power
 from .report import DEFAULT_TITLE, Reporter
@@ -104,6 +104,7 @@ __all__ = [
     "report_mlperf_configuration",
     "report_mlperf_result",
     "report_power",
+    "report_server_kv_cache",
     "report_workload_result",
     "run_rows",
     "runner_rows",
