@@ -3,7 +3,8 @@
 """
 Each vLLM worker's KV cache usage, where its prompt tokens came from, its preemptions and its NIXL
 KV cache transfers, and the Mooncake store they share if any, from the server metrics aiperf
-scraped during the profiling phase.
+scraped during the profiling phase, or that :class:`~production_test_framework.vllm.metrics.ServerMetricsRecorder`
+read during a run.
 """
 
 import json
@@ -13,7 +14,7 @@ import statistics
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
 _log = logging.getLogger(__name__)
@@ -25,6 +26,7 @@ __all__ = [
     "add_buckets",
     "bucket_quantile",
     "mooncake_store_stats",
+    "read_server_metrics",
     "worker_kv_stats",
 ]
 
@@ -109,12 +111,19 @@ class WorkerKvStats:
     queue_buckets: Mapping[str, float] = field(default_factory=dict)
     prefill_buckets: Mapping[str, float] = field(default_factory=dict)
     first_token_buckets: Mapping[str, float] = field(default_factory=dict)
-    #: The tokens it generated after each request's first, which a prefill worker never does
+    #: The tokens it generated after each request's first, which a prefill worker never does, and their summed time
     decoded_tokens: int = 0
-    #: The tokens its GPUs' prefix cache holds, 0 when it is off; None when the server does not say
+    inter_token_seconds: float = 0.0
+    #: The tokens its GPUs' prefix cache holds, 0 when it is off, and their whole KV cache pool; None when the
+    #: server does not say
     cache_tokens: int | None = None
+    pool_tokens: int | None = None
     #: The bytes a token takes in the store from each of its GPUs, None when it saved nothing
     store_token_bytes: float | None = None
+    #: Its store loads, saves and failures are what the run added, as a recorder counts them from its
+    #: first read; aiperf's leave out each series' first, and count a failure series as one at least.
+    #: None when it reports none.
+    store_counts_exact: bool | None = None
 
     def _share(self, tokens: float) -> float | None:
         total = self.cached_tokens + self.transferred_tokens + self.computed_tokens
@@ -193,9 +202,15 @@ def _by_label(metric: dict[str, Any] | None, label: str, stat: str = "total") ->
     return found
 
 
-def _cache_blocks(metric: dict[str, Any] | None) -> dict[str, tuple[int, int]]:
-    """Each endpoint's prefix cache as ``(tokens, tokens per block)``, its engines' added up."""
-    found: dict[str, tuple[int, int]] = {}
+class _Cache(NamedTuple):
+    prefix_tokens: int
+    block_tokens: int
+    pool_tokens: int
+
+
+def _cache_blocks(metric: dict[str, Any] | None) -> dict[str, _Cache]:
+    """Each endpoint's KV cache, its engines' added up: the prefix cache is the pool, or 0 when off."""
+    found: dict[str, _Cache] = {}
     for series in (metric or {}).get("series") or []:
         endpoint = urlsplit(series.get("endpoint_url") or "").netloc
         labels = series.get("labels") or {}
@@ -203,15 +218,17 @@ def _cache_blocks(metric: dict[str, Any] | None) -> dict[str, tuple[int, int]]:
             block, blocks = int(labels["block_size"]), int(labels["num_gpu_blocks"])
         except KeyError, ValueError:
             continue
-        held = blocks * block if labels.get("enable_prefix_caching") != "False" else 0
-        found[endpoint] = found.get(endpoint, (0, 0))[0] + held, block
+        held, _, pool = found.get(endpoint, _Cache(0, 0, 0))
+        prefix = blocks * block if labels.get("enable_prefix_caching") != "False" else 0
+        found[endpoint] = _Cache(held + prefix, block, pool + blocks * block)
     return found
 
 
 def _failed_operations(metric: dict[str, Any] | None) -> dict[tuple[str, str], int]:
     """
-    Each endpoint's failed store operations, at least. vLLM adds a status's series at its first
-    operation and aiperf counts from a series' first scrape, so one that counts 0 still had one.
+    Each endpoint's failed store operations: exact for a series marked ``exact``, else at least.
+    vLLM adds a status's series at its first operation and aiperf counts from a series' first
+    scrape, so one that counts 0 still had one.
     """
     found: dict[tuple[str, str], int] = {}
     for series in (metric or {}).get("series") or []:
@@ -219,7 +236,18 @@ def _failed_operations(metric: dict[str, Any] | None) -> dict[tuple[str, str], i
         labels = series.get("labels") or {}
         if endpoint and labels.get("status", "ok") != "ok":
             key = endpoint, labels.get("operation", "")
-            found[key] = found.get(key, 0) + max(1, int((series.get("stats") or {}).get("total") or 0))
+            failed = int((series.get("stats") or {}).get("total") or 0)
+            found[key] = found.get(key, 0) + (failed if series.get("exact") else max(1, failed))
+    return found
+
+
+def _exact_counts(*metrics: dict[str, Any] | None) -> dict[str, bool]:
+    """Each endpoint with series of *metrics*: whether all of them are marked ``exact``."""
+    found: dict[str, bool] = {}
+    for metric in metrics:
+        for series in (metric or {}).get("series") or []:
+            endpoint = urlsplit(series.get("endpoint_url") or "").netloc
+            found[endpoint] = found.get(endpoint, True) and bool(series.get("exact"))
     return found
 
 
@@ -273,8 +301,11 @@ def _total(stats: list[dict[str, Any]], key: str) -> float:
     return sum(float(s.get(key) or 0) for s in stats)
 
 
-def _metrics(artifact_dir: Path) -> dict[str, Any]:
-    path = Path(artifact_dir) / SERVER_METRICS_FILE
+def read_server_metrics(source: Path | Mapping[str, Any]) -> Mapping[str, Any]:
+    """*source*'s metrics: what a recorder read, as it is, or an artifact directory's aiperf export."""
+    if isinstance(source, Mapping):
+        return source
+    path = Path(source) / SERVER_METRICS_FILE
     try:
         return json.loads(path.read_text()).get("metrics") or {}
     except FileNotFoundError:
@@ -284,9 +315,9 @@ def _metrics(artifact_dir: Path) -> dict[str, Any]:
         return {}
 
 
-def mooncake_store_stats(artifact_dir: Path) -> MooncakeStoreStats | None:
-    """The Mooncake store's figures from *artifact_dir*'s server metrics; None when no master was scraped."""
-    metrics = _metrics(artifact_dir)
+def mooncake_store_stats(source: Path | Mapping[str, Any]) -> MooncakeStoreStats | None:
+    """The Mooncake store's figures from *source*'s server metrics; None when no master was scraped."""
+    metrics = read_server_metrics(source)
     if MASTER_CAPACITY not in metrics:
         return None
 
@@ -310,9 +341,12 @@ def mooncake_store_stats(artifact_dir: Path) -> MooncakeStoreStats | None:
     )
 
 
-def worker_kv_stats(artifact_dir: Path) -> list[WorkerKvStats]:
-    """Each worker's KV cache figures from *artifact_dir*'s server metrics, by endpoint; [] without them."""
-    metrics = _metrics(artifact_dir)
+def worker_kv_stats(source: Path | Mapping[str, Any]) -> list[WorkerKvStats]:
+    """
+    Each worker's KV cache figures, by endpoint, from *source*: an artifact directory with aiperf's server
+    metrics export, or the metrics a recorder read. [] without them.
+    """
+    metrics = read_server_metrics(source)
     usage, sent, seconds, failed, expired = (
         _by_endpoint(metrics.get(name))
         for name in (KV_CACHE_USAGE, NIXL_BYTES, NIXL_SECONDS, NIXL_FAILED, NIXL_EXPIRED)
@@ -323,6 +357,7 @@ def worker_kv_stats(artifact_dir: Path) -> list[WorkerKvStats]:
     store_seconds = _by_label(metrics.get(STORE_SECONDS), "operation", "sum")
     store_keys = _by_label(metrics.get(STORE_KEYS), "operation")
     caches = _cache_blocks(metrics.get(CACHE_CONFIG))
+    exact = _exact_counts(metrics.get(STORE_BYTES), metrics.get(STORE_OPERATIONS))
     preemptions = _by_endpoint(metrics.get(PREEMPTIONS))
     requests, queued, prefilled, first = (
         _by_endpoint(metrics.get(name)) for name in (REQUESTS, QUEUE_SECONDS, PREFILL_SECONDS, FIRST_TOKEN_SECONDS)
@@ -363,9 +398,12 @@ def worker_kv_stats(artifact_dir: Path) -> list[WorkerKvStats]:
             prefill_buckets=prefill_buckets.get(endpoint, {}),
             first_token_buckets=first_buckets.get(endpoint, {}),
             decoded_tokens=int(_total(decoded.get(endpoint, []), "count")),
-            cache_tokens=caches[endpoint][0] if endpoint in caches else None,
+            inter_token_seconds=_total(decoded.get(endpoint, []), "sum"),
+            cache_tokens=caches[endpoint].prefix_tokens if endpoint in caches else None,
+            pool_tokens=caches[endpoint].pool_tokens if endpoint in caches else None,
+            store_counts_exact=exact.get(endpoint),
             store_token_bytes=(
-                store_bytes.get((endpoint, STORE_SAVE), 0.0) / keys / caches[endpoint][1]
+                store_bytes.get((endpoint, STORE_SAVE), 0.0) / keys / caches[endpoint].block_tokens
                 if endpoint in caches and (keys := store_keys.get((endpoint, STORE_SAVE), 0.0))
                 else None
             ),

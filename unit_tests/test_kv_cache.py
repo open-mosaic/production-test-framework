@@ -5,10 +5,11 @@
 
 import json
 from dataclasses import replace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+from production_test_framework.agentx.power import PowerSummary
 from production_test_framework.agentx.server_metrics import (
     SERVER_METRICS_FILE,
     MooncakeStoreStats,
@@ -23,6 +24,7 @@ from production_test_framework.reporting.kv_cache import (
     HANDOFF_TITLE,
     HIT_RATE_TITLE,
     PREFIX_HIT_TITLE,
+    STORE_FIRST_CAPTION,
     STORE_TITLE,
     TRANSFER_TITLE,
     USAGE_CAPTION,
@@ -34,9 +36,11 @@ from production_test_framework.reporting.kv_cache import (
     mooncake_store_rows,
     prefix_hit_rows,
     report_kv_cache,
+    report_server_kv_cache,
     worker_roles,
 )
 from production_test_framework.vllm.metrics import StoreTransfers
+from production_test_framework.vllm.mooncake_store import MooncakeStore, master_capacity
 from production_test_framework.workload.mooncake_workload import ExpectedHitRate
 
 #: What vLLM counts on the worker that makes the NIXL transfers
@@ -100,6 +104,7 @@ class TestWorkerKvStats:
         )
         assert decode.usage_max_pct == pytest.approx(99.86)
         assert decode.transfer_rate == pytest.approx(2.0e10)
+        assert (decode.decoded_tokens, decode.inter_token_seconds) == (500, 9.0)
 
     def test_averages_engines_but_keeps_the_highest_max(self, tmp_path):
         usage = {"series": [_series(PREFILL, avg=0.2, max=0.5), _series(PREFILL, avg=0.4, max=0.9)]}
@@ -354,6 +359,28 @@ class TestMooncakeStore:
         ]
 
 
+class TestStoreServer:
+    @pytest.mark.parametrize(
+        "text, capacity",
+        [
+            ("# HELP x\nmaster_total_capacity_bytes 1.073741824e+11\nother 1\n", 107374182400),
+            ("up 1", None),  # another service on the port is no master
+        ],
+    )
+    def test_the_masters_capacity_is_read_from_its_metrics(self, text, capacity):
+        reply = MagicMock(ok=True, text=text)
+        with patch("production_test_framework.vllm.mooncake_store.requests.get", return_value=reply):
+            assert master_capacity("http://reti:9103/metrics") == capacity
+
+    def test_a_client_over_tcp_names_no_device(self):
+        command = MooncakeStore("8GB", host="reti", address="10.1.7.100").client_command()
+        assert "--device_names=" in command and "--protocol=tcp" in command and "--port=50052" in command
+
+    def test_the_masters_metrics_are_on_the_store_server(self):
+        assert MooncakeStore(host="me@reti", metrics_port=9103).metrics_url("echo") == "http://reti:9103/metrics"
+        assert MooncakeStore().metrics_url("echo") == "http://echo:9003/metrics"
+
+
 class TestRoles:
     def test_the_worker_that_generates_is_decode_unless_named(self, tmp_path):
         stats = worker_kv_stats(_export(tmp_path, DISAGG))
@@ -378,11 +405,26 @@ class TestRoles:
     def test_the_handoff_is_not_a_store_hit(self, tmp_path):
         stats = worker_kv_stats(_export(tmp_path, STORE))
         roles = worker_roles(stats)
-        assert hit_rate_rows(stats, roles, store=True) == [
+        assert hit_rate_rows(stats, roles, True) == [
             ["prefill", "1,000", "20.0", "37.5", "-", "50.0"],
             ["decode", "1,000", "0.0", "-", "100.0", "0.0"],
         ]
-        assert hit_rate_rows(stats, roles, store=False)[0][3] == "no store"
+        assert hit_rate_rows(stats, roles, False)[0][3] == "no store"
+
+    @pytest.mark.parametrize(
+        "store, cpu_offload, column, prefill_hit",
+        [
+            (MooncakeStoreStats(capacity_bytes=1e7), False, "store hit rate %", "37.5"),
+            (None, True, "CPU offload hit rate %", "37.5"),
+            (None, False, "store hit rate %", "no store"),
+        ],
+    )
+    def test_the_hit_rate_names_the_tier_beyond_the_gpu(self, tmp_path, store, cpu_offload, column, prefill_hit):
+        reporter = MagicMock()
+        stats = worker_kv_stats(_export(tmp_path, STORE))
+        report_kv_cache(reporter, stats, worker_roles(stats), store, cpu_offload=cpu_offload)
+        (table,) = [c for c in reporter.table.call_args_list if c.kwargs["title"] == HIT_RATE_TITLE]
+        assert (table.args[0][3], table.args[1][0][3]) == (column, prefill_hit)
 
     @pytest.mark.parametrize(
         "queued, time, rate",
@@ -484,6 +526,13 @@ class TestPrefixHits:
         assert rows[1] == ["expected, this setup (2 x 2,048 tokens on GPU)", "10.0", "-", "15.0"]
         assert self.sizes["store_cache_tokens"] == 0
 
+    def test_rows_with_cpu_offload_model_the_gpu_alone(self):
+        rows = prefix_hit_rows(self._workers(), self._expected, tier=True)
+        assert rows[1:] == [
+            ["expected, this setup (2 x 2,048 tokens on GPU)", "10.0", "-", "-"],
+            ["measured", "9.0", "2.0", "11.0"],
+        ]
+
     def test_no_row_for_a_setup_of_unknown_size(self):
         store = MooncakeStoreStats(capacity_bytes=1e7)
         for workers, gpus in ((self._workers(), 2), (self._workers(store_token_bytes=500.0), None)):
@@ -500,8 +549,8 @@ class TestPrefixHits:
             "vllm:mooncake_store_operation_keys": {"series": [_labelled(PREFILL, "operation", "save_put", total=1000)]},
         }
         prefill, decode = worker_kv_stats(_export(tmp_path, metrics))
-        assert (prefill.cache_tokens, prefill.store_token_bytes) == (tokens, 6e9 / 1000 / 64)
-        assert (decode.cache_tokens, decode.store_token_bytes) == (None, None)
+        assert (prefill.cache_tokens, prefill.pool_tokens, prefill.store_token_bytes) == (tokens, 6400, 6e9 / 1000 / 64)
+        assert (decode.cache_tokens, decode.pool_tokens, decode.store_token_bytes) == (None, None, None)
 
     def test_the_report_notes_a_trace_it_could_not_read(self, tmp_path):
         reporter = MagicMock()
@@ -533,3 +582,67 @@ class TestPrefixHits:
         report_kv_cache(reporter, worker_kv_stats(_export(tmp_path, DISAGG)), expected_hits=self._expected)
         (table,) = [c for c in reporter.table.call_args_list if c.kwargs["title"] == PREFIX_HIT_TITLE]
         assert table.args[1][-1] == ["measured", "25.0", "-", "25.0"]
+
+
+class TestRecordedMetrics:
+    """report_server_kv_cache on metrics a recorder read, with the roles and GPUs the power sampler noted."""
+
+    POWER = PowerSummary(
+        worker_roles={"node:8100": "prefill", "node:8200": "decode"},
+        worker_gpus={"node:8100": 2, "node:8200": 2},
+        role_worker_gpus={"prefill": 2, "decode": 2},
+    )
+
+    @pytest.mark.parametrize(
+        "metrics, cpu_offload, column, prefill_hit, store_table",
+        [
+            (STORE, False, "store hit rate %", "37.5", True),
+            (
+                {k: v for k, v in STORE.items() if not k.startswith(("master_", "total_get", "valid_get"))},
+                True,
+                "CPU offload hit rate %",
+                "37.5",
+                False,
+            ),
+            (DISAGG, False, "store hit rate %", "no store", False),
+        ],
+        ids=["store", "CPU offload", "no store"],
+    )
+    def test_each_arm_reports_its_hit_rate_by_role(self, metrics, cpu_offload, column, prefill_hit, store_table):
+        reporter = MagicMock()
+        workers = report_server_kv_cache(reporter, metrics, self.POWER, cpu_offload=cpu_offload)
+        assert [w.endpoint for w in workers] == ["node:8100", "node:8200"]
+        tables = {call.kwargs["title"]: call for call in reporter.table.call_args_list}
+        assert [USAGE_TITLE, HIT_RATE_TITLE, TRANSFER_TITLE, HANDOFF_TITLE] == [t for t in tables if t != STORE_TITLE]
+        assert (STORE_TITLE in tables) is store_table and PREFIX_HIT_TITLE not in tables
+        hit = tables[HIT_RATE_TITLE]
+        assert (hit.args[0][3], hit.args[1][0][:1], hit.args[1][0][3]) == (column, ["prefill"], prefill_hit)
+        assert tables[HANDOFF_TITLE].args[1][0][2] == "15"  # 30 transfers over the power sampler's 2 decode GPUs
+
+    def test_transfers_read_around_the_run_go_to_the_stores_table(self):
+        reporter = MagicMock()
+        moved = [StoreTransfers(store_loaded_bytes=8e9, store_load_seconds=4.0)]
+        report_server_kv_cache(reporter, STORE, None, moved)
+        (store,) = [c for c in reporter.table.call_args_list if c.kwargs["title"] == STORE_TITLE]
+        assert ["loaded by workers", "8.0", "GB"] in store.args[1]
+
+    def test_a_recorders_store_counts_are_exact(self):
+        reporter = MagicMock()
+        recorded = {
+            name: {"series": [{**series, "exact": True} for series in metric["series"]]}
+            for name, metric in STORE.items()
+        }
+        workers = report_server_kv_cache(reporter, recorded)
+        assert [w.store_counts_exact for w in workers] == [True, None]  # decode used no store
+        (store,) = [c for c in reporter.table.call_args_list if c.kwargs["title"] == STORE_TITLE]
+        # Its failed-load series counted none in the run; aiperf's count of it is "at least 1"
+        assert ["loaded by workers, failed", "0", "operations"] in store.args[1]
+        assert not any(STORE_FIRST_CAPTION in call.args[0] for call in reporter.note.call_args_list)
+
+    @pytest.mark.parametrize("source", ["export", "unmarked"])
+    def test_aiperfs_store_counts_are_at_least(self, tmp_path, source):
+        reporter = MagicMock()
+        report_server_kv_cache(reporter, _export(tmp_path, STORE) if source == "export" else STORE)
+        (store,) = [c for c in reporter.table.call_args_list if c.kwargs["title"] == STORE_TITLE]
+        assert ["loaded by workers, failed", "at least 1", "operations"] in store.args[1]
+        assert STORE_FIRST_CAPTION in reporter.note.call_args.args[0]
