@@ -199,6 +199,8 @@ class Table:
     left: set[int] = field(default_factory=set)
     status_column: int | None = None
     status_classes: Mapping[str, str] = field(default_factory=dict)
+    #: Hover text for each cell, shaped like *rows*; "" for none. HTML only.
+    tips: list[list[str]] | None = None
 
 
 def render_table(table: Table, indent: str = "  ") -> str:
@@ -226,17 +228,26 @@ def render_table_html(table: Table) -> str:
 
     left_aligned = {0} | table.left
 
-    def cell(tag: str, index: int, text: str) -> str:
+    def cell(tag: str, index: int, text: str, tip: str = "") -> str:
         classes = [] if index in left_aligned else ["num"]
         if tag == "td" and index == table.status_column:
             classes.append(table.status_classes.get(text) or STATUS_CLASS.get(text, ""))
+        if tip:
+            classes.append("tip")
         present = [c for c in classes if c]
         attr = f" class='{' '.join(present)}'" if present else ""
+        if tip:
+            attr += f" title='{html.escape(tip)}'"
         return f"<{tag}{attr}>{html.escape(text)}</{tag}>"
+
+    def tip(row: int, index: int) -> str:
+        tips = table.tips or []
+        return tips[row][index] if row < len(tips) and index < len(tips[row]) else ""
 
     head = "".join(cell("th", i, h) for i, h in enumerate(table.headers))
     body = "".join(
-        "<tr>" + "".join(cell("td", i, value) for i, value in enumerate(row)) + "</tr>" for row in table.rows
+        "<tr>" + "".join(cell("td", i, value, tip(r, i)) for i, value in enumerate(row)) + "</tr>"
+        for r, row in enumerate(table.rows)
     )
     return f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
 
