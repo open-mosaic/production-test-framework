@@ -10,6 +10,7 @@ from production_test_framework.reporting.cached_tokens import (
     NO_USAGE,
     CachedRequest,
     cached_requests,
+    cached_share,
     cached_ttft_rows,
     grouped_ttft_rows,
     report_cached_ttft,
@@ -54,6 +55,12 @@ def test_no_count_at_all_is_not_taken_for_misses(tmp_path):
     reporter.note.assert_called_once_with(NO_USAGE)
     reporter.table.assert_not_called()
     assert cached_requests(tmp_path / "missing.jsonl") == []
+
+
+def test_the_share_of_prompt_tokens_found_cached():
+    requests = [CachedRequest(0, 1, 1000, 512), CachedRequest(1, 1, 3000, 0)]
+    assert cached_share(requests) == 512 / 4000
+    assert cached_share([]) is None
 
 
 def test_rows_split_at_one_block():

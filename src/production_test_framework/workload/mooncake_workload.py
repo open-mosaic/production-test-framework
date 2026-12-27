@@ -10,7 +10,8 @@ They hold no text and no sessions.
 :class:`MooncakeTrace` fetches one trace once, at a pinned commit, and checks its SHA-256.
 :class:`MooncakeWorkload` replays it at its recorded timestamps with aiperf's ``mooncake_trace``
 loader, which synthesizes prompts that share prefixes as the hash ids say, and scores the run as
-AgentX's. :func:`trace_window` counts what a window of it replays on a server, and
+AgentX's. :func:`trace_window` counts what a window of it replays on a server,
+:func:`window_for_load` finds the window and speed that send a given load of prompt tokens, and
 :func:`expected_hit_rate` estimates the share of those prompts' tokens that prefill workers with GPU
 caches and a Mooncake store of given sizes hit.
 """
@@ -48,6 +49,7 @@ __all__ = [
     "replay_at_speed",
     "replayed_requests",
     "trace_window",
+    "window_for_load",
 ]
 
 MOONCAKE_COMMIT = "7472d4eafd1d9d10fd0c73d67c1530576a4b3892"
@@ -125,12 +127,16 @@ class MooncakeTrace:
 
 @dataclass
 class TraceWindow:
-    """The requests of a trace that arrive in a window, those of them a server takes, and those of these capped."""
+    """
+    The requests of a trace that arrive in a window, those of them a server takes, those of these
+    capped, and the prompt tokens of those it takes.
+    """
 
     requests: int = 0
     replayed: int = 0
     capped: int = 0
     span_s: float = 0.0
+    prompt_tokens: int = 0
 
 
 def _requests(trace: Path) -> Iterator[dict[str, Any]]:
@@ -158,9 +164,9 @@ def trace_window(
 ) -> TraceWindow:
     """
     Count the requests of *trace* that arrive from *start_ms* to *end_ms*, inclusive, and those of
-    them with ``input_length`` at most *max_isl*, the ones aiperf replays; *capped* are those of
-    these whose ``output_length`` is over *max_osl*. *span_s* is when the last request of the trace
-    arrives. Raises OSError or ValueError for an unreadable trace.
+    them with ``input_length`` at most *max_isl*, the ones aiperf replays, and their prompt tokens;
+    *capped* are those of these whose ``output_length`` is over *max_osl*. *span_s* is when the last
+    request of the trace arrives. Raises OSError or ValueError for an unreadable trace.
     """
     window = TraceWindow()
     for request in _requests(trace):
@@ -169,6 +175,7 @@ def trace_window(
             window.requests += 1
             if _fits(request, max_isl):
                 window.replayed += 1
+                window.prompt_tokens += int(request.get("input_length") or 0)
                 window.capped += max_osl is not None and int(request.get("output_length") or 0) > max_osl
     return window
 
@@ -188,6 +195,35 @@ def replay_at_speed(trace: Path, start_ms: int, end_ms: int | None, speed: float
         for request in replayed_requests(trace, start_ms, end_ms):
             lines.write(json.dumps({**request, "timestamp": scaled(int(request["timestamp"]))}) + "\n")
     return None if end_ms is None else scaled(end_ms)
+
+
+def window_for_load(
+    trace: Path, start_ms: int, duration_s: float, tokens_per_s: float, max_isl: int | None = None
+) -> tuple[int, float]:
+    """
+    The end, in ms, of the window from *start_ms* whose replayed requests (``input_length`` at most
+    *max_isl*) hold *tokens_per_s* times *duration_s* prompt tokens, and the speed that replays that
+    window in *duration_s*. The trace is read only as far as that end. Raises ValueError when the
+    trace holds fewer tokens from *start_ms*, when its first request there alone holds more, or
+    when its requests are out of time order, and OSError or ValueError for an unreadable trace.
+    """
+    need, total, last = tokens_per_s * duration_s, 0, start_ms
+    for request in replayed_requests(trace, start_ms, None, max_isl):
+        timestamp = int(request["timestamp"])
+        if timestamp < last:
+            raise ValueError(f"{trace.name} is out of time order at {timestamp} ms")
+        total, last = total + int(request["input_length"]), timestamp
+        if total >= need:
+            if timestamp == start_ms:
+                raise ValueError(
+                    f"{tokens_per_s:g} prompt tokens/s over {duration_s:g} s is less than the first request of "
+                    f"{trace.name} from {start_ms} ms"
+                )
+            return timestamp, (timestamp - start_ms) / (duration_s * 1000)
+    raise ValueError(
+        f"{trace.name} holds {total:,} prompt tokens from {start_ms} ms, fewer than the {need:,.0f} of "
+        f"{tokens_per_s:g} tokens/s over {duration_s:g} s"
+    )
 
 
 @dataclass

@@ -84,6 +84,31 @@ class TestTraceWindow:
     def test_offsets_are_inclusive_and_max_isl_leaves_out_longer_inputs(self, tmp_path):
         window = mooncake_workload.trace_window(_source(tmp_path), start_ms=1000, end_ms=2000, max_isl=8000)
         assert (window.requests, window.replayed, window.span_s) == (2, 1, 3.0)
+        assert window.prompt_tokens == 100
+
+    @pytest.mark.parametrize(
+        ("start_ms", "tokens_per_s", "max_isl", "end_ms", "speed"),
+        [
+            (0, 7500, None, 1000, 0.5),  # the first two requests, 15,000 tokens, over 2 s
+            (0, 3100, 8000, 3000, 1.5),  # without the 9,000-token request, its window reaches the last one
+            (1000, 4550, None, 2000, 0.5),
+        ],
+    )
+    def test_the_window_holding_a_load_and_the_speed_that_sends_it(
+        self, tmp_path, start_ms, tokens_per_s, max_isl, end_ms, speed
+    ):
+        found = mooncake_workload.window_for_load(_source(tmp_path), start_ms, 2, tokens_per_s, max_isl)
+        assert found == (end_ms, speed)
+
+    @pytest.mark.parametrize(("tokens_per_s", "match"), [(2000, "less than the first request"), (8000, "fewer than")])
+    def test_a_load_under_the_first_request_or_over_the_trace_fails(self, tmp_path, tokens_per_s, match):
+        with pytest.raises(ValueError, match=match):
+            mooncake_workload.window_for_load(_source(tmp_path), 0, 2, tokens_per_s)
+
+    def test_a_trace_out_of_time_order_fails(self, tmp_path):
+        data = "".join(json.dumps(request) + "\n" for request in [REQUESTS[1], REQUESTS[0]]).encode()
+        with pytest.raises(ValueError, match="out of time order at 0 ms"):
+            mooncake_workload.window_for_load(_source(tmp_path, data), 0, 2, 7600)
 
     @pytest.mark.parametrize(
         ("start_ms", "end_ms", "speed", "requests", "end"),

@@ -36,6 +36,7 @@ __all__ = [
     "agentx_token_rows",
     "agentx_summary_rows",
     "aiperf_metric_rows",
+    "aiperf_ms",
     "flattened_rows",
     "latency_in_ms",
     "png_figure",
@@ -80,7 +81,7 @@ def _percent(value: Any) -> str:
     return "-" if value is None else f"{float(value) * 100:.2f}%"
 
 
-def _aiperf_ms(result: AgentxResult, metric: str, stat: str) -> float | None:
+def aiperf_ms(result: AgentxResult, metric: str, stat: str) -> float | None:
     """One stat of an aiperf latency metric in milliseconds, or None when aiperf lacks it."""
     entry = result.metrics.get(metric) or {}
     value = convert_time(entry.get(stat), str(entry.get("unit", "")))
@@ -139,9 +140,9 @@ def agentx_summary_rows(result: AgentxResult) -> list[list[str]]:
         ],
         ["TTFT mean", format_cell(convert_time(_get(requests, "latency", "ttft", "mean"), "s")), "ms"],
         ["TTFT p95", format_cell(convert_time(_get(requests, "latency", "ttft", "p95"), "s")), "ms"],
-        ["TTFT p99 (aiperf)", format_cell(_aiperf_ms(result, "time_to_first_token", "p99")), "ms"],
-        ["TPOT mean (aiperf ITL)", format_cell(_aiperf_ms(result, "inter_token_latency", "avg")), "ms"],
-        ["TPOT p99 (aiperf ITL)", format_cell(_aiperf_ms(result, "inter_token_latency", "p99")), "ms"],
+        ["TTFT p99 (aiperf)", format_cell(aiperf_ms(result, "time_to_first_token", "p99")), "ms"],
+        ["TPOT mean (aiperf ITL)", format_cell(aiperf_ms(result, "inter_token_latency", "avg")), "ms"],
+        ["TPOT p99 (aiperf ITL)", format_cell(aiperf_ms(result, "inter_token_latency", "p99")), "ms"],
         ["interactivity mean", format_cell(_get(requests, "latency", "intvty", "mean"), "tok/s/user"), "tok/s/user"],
         ["E2E latency mean", format_cell(convert_time(_get(requests, "latency", "e2el", "mean"), "s")), "ms"],
         ["theoretical prefix cache hit rate", _percent(_get(requests, "cache", "theoretical_cache_hit_rate")), ""],

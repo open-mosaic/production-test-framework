@@ -215,21 +215,22 @@ class AgentxResult:
             if isinstance(value, dict) and "unit" in value and any(key != "unit" for key in value)
         }
 
-    def _avg(self, name: str) -> float | None:
+    def avg(self, name: str) -> float | None:
+        """The mean of aiperf's metric *name*, or None when it has none."""
         value = (self.aggregate.get(name) or {}).get("avg")
         return None if value is None else float(value)
 
     @property
     def successful_requests(self) -> int:
-        return int(self._avg("request_count") or 0)
+        return int(self.avg("request_count") or 0)
 
     @property
     def error_requests(self) -> int:
-        return int(self._avg("error_request_count") or 0)
+        return int(self.avg("error_request_count") or 0)
 
     @property
     def completed_requests(self) -> int:
-        completed = self._avg("completed_request_count")
+        completed = self.avg("completed_request_count")
         return int(completed) if completed is not None else self.successful_requests + self.error_requests
 
     @property
