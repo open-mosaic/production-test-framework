@@ -12,7 +12,7 @@ import pytest
 from production_test_framework.host import Host
 from production_test_framework.ssh import CommandResult
 from production_test_framework.vllm import server
-from production_test_framework.vllm.mooncake_store import MooncakeStore, rdma_devices
+from production_test_framework.vllm.mooncake_store import MooncakeStore, rdma_devices, rdma_ports
 from production_test_framework.vllm.server import (
     AMD,
     NVIDIA,
@@ -555,21 +555,62 @@ class TestDeployment:
 
 
 @pytest.mark.parametrize(
-    ("ports", "devices"),
+    ("ports", "fastest"),
     [
-        ("", []),
-        ("mlx5_0 1: DOWN 400 Gb/sec (4X NDR)", []),
+        ("", {}),
+        ("mlx5_0:1 1: DOWN 400 Gb/sec (4X NDR)", {}),
         (
-            "mlx5_1 4: ACTIVE 400 Gb/sec (4X NDR)\nmlx5_0 4: ACTIVE 400 Gb/sec (4X NDR)\n"
-            "mlx5_2 4: ACTIVE 25 Gb/sec (1X EDR)\nmlx5_3 1: DOWN 800 Gb/sec (4X XDR)",
-            ["mlx5_0", "mlx5_1"],
+            "mlx5_1:1 4: ACTIVE 400 Gb/sec (4X NDR)\nmlx5_0:1 1: DOWN 400 Gb/sec (4X NDR)\n"
+            "mlx5_0:2 4: ACTIVE 400 Gb/sec (4X NDR)\nmlx5_2:1 4: ACTIVE 25 Gb/sec (1X EDR)\n"
+            "mlx5_3:1 1: DOWN 800 Gb/sec (4X XDR)",
+            {"mlx5_0": "mlx5_0:2", "mlx5_1": "mlx5_1:1"},
         ),
     ],
 )
-def test_rdma_devices_are_the_fastest_with_a_link(ports, devices):
+def test_rdma_devices_are_the_fastest_with_a_link_on_their_port_with_one(ports, fastest):
     host = Host()
     with patch.object(host, "shell", return_value=CommandResult(0, ports, "")):
-        assert rdma_devices(host) == devices
+        assert rdma_ports(host) == fastest
+        assert rdma_devices(host) == list(fastest)
+
+
+#: nvidia-smi topo -m on a machine like elkn's, cut to 4 GPUs: two 100G NICs beside each pair, a
+#: 25G NIC within the first NUMA node, the header underlined as nvidia-smi prints it
+TOPO = (
+    "\x1b[4m\tGPU0\tGPU1\tGPU2\tGPU3\tNIC0\tNIC1\tNIC2\tNIC3\tNIC4\tCPU Affinity\tNUMA Affinity\x1b[0m\n"
+    "GPU0\t X \tPIX\tSYS\tSYS\tPXB\tPXB\tNODE\tSYS\tSYS\t0-15\t0\n"
+    "GPU1\tPIX\t X \tSYS\tSYS\tPXB\tPXB\tNODE\tSYS\tSYS\t0-15\t0\n"
+    "GPU2\tSYS\tSYS\t X \tPIX\tSYS\tSYS\tSYS\tPXB\tPXB\t16-31\t1\n"
+    "GPU3\tSYS\tSYS\tPIX\t X \tSYS\tSYS\tSYS\tPXB\tPXB\t16-31\t1\n"
+    "NIC0\tPXB\tPXB\tSYS\tSYS\t X \tPIX\tNODE\tSYS\tSYS\n"
+    "\nLegend:\n\n  X    = Self\n  PIX  = Connection traversing at most a single PCIe bridge\n\n"
+    "NIC Legend:\n\n  NIC0: mlx5_0\n  NIC1: mlx5_1\n  NIC2: mlx5_4\n  NIC3: mlx5_6\n  NIC4: mlx5_7\n"
+)
+#: The fastest devices with a link up, on their port: mlx5_7's second
+FAST = {"mlx5_0": "mlx5_0:1", "mlx5_1": "mlx5_1:1", "mlx5_6": "mlx5_6:1", "mlx5_7": "mlx5_7:2"}
+NO_MLX5_1 = {device: port for device, port in FAST.items() if device != "mlx5_1"}
+FIRST_PAIR = {device: FAST[device] for device in ("mlx5_0", "mlx5_1")}
+
+
+@pytest.mark.parametrize(
+    ("fastest", "topo", "nics"),
+    [
+        # Each GPU the nearest of the fastest devices, the pair beside two GPUs shared one each
+        (FAST, CommandResult(0, TOPO, ""), ("mlx5_0:1", "mlx5_1:1", "mlx5_6:1", "mlx5_7:2")),
+        # One device up beside the pair: both GPUs take it
+        (NO_MLX5_1, CommandResult(0, TOPO, ""), ("mlx5_0:1", "mlx5_0:1", "mlx5_6:1", "mlx5_7:2")),
+        # The other NUMA node's GPUs take the devices across, when none is up on theirs
+        (FIRST_PAIR, CommandResult(0, TOPO, ""), ("mlx5_0:1", "mlx5_1:1", "mlx5_0:1", "mlx5_1:1")),
+        ({}, CommandResult(0, TOPO, ""), ()),
+        # No nvidia-smi, or it fails
+        (FAST, CommandResult(127, "", "nvidia-smi: not found"), ()),
+        (FAST, CommandResult(0, "", ""), ()),
+    ],
+)
+def test_gpu_nics_are_the_nearest_fastest_devices_spread_over_the_gpus(fastest, topo, nics):
+    host = FakeHost(local=False, replies={"nvidia-smi topo": topo})
+    with patch.object(server, "rdma_ports", return_value=fastest):
+        assert server.gpu_nics(host) == nics
 
 
 IP_ADDR = CommandResult(
@@ -694,6 +735,81 @@ class TestNodes:
         host.shell.return_value = CommandResult(0, "", "")
         assert server.rdma_device(host, "10.20.0.180") is None
         assert server.rdma_device(host, "10.9.9.9") is None
+
+    def test_each_worker_gets_the_rdma_devices_of_its_gpus(self):
+        nodes = [Node("lima", "10.20.0.180", 8, nics=tuple(f"mlx5_{i // 2}:1" for i in range(8))), NODES[1]]
+        workers = placed_workers({"prefill": (Pool(2, 2), nodes[:1]), "decode": (Pool(1, 8), nodes[1:])})
+        assert [w.nics for w in workers] == [("mlx5_0:1",) * 2, ("mlx5_1:1",) * 2, ()]
+        workers = placed_workers({"prefill": (Pool(1, 4), nodes[:1]), "decode": (Pool(1, 8), nodes[1:])})
+        assert workers[0].nics == ("mlx5_0:1", "mlx5_0:1", "mlx5_1:1", "mlx5_1:1")
+
+    @pytest.mark.parametrize("nics", [("mlx5_0:1",), ("mlx5_0",) * 8], ids=["one for 8 GPUs", "no port"])
+    def test_nics_are_a_device_and_port_for_each_gpu(self, nics):
+        with pytest.raises(VllmError, match=f"lima lists {len(nics)} nics for 8 GPUs"):
+            Node("lima", "10.20.0.180", 8, nics=nics)
+
+    @pytest.fixture
+    def lima_rails(self):
+        """
+        lima's devices on the store's rail 10.1.7/24, and those with an address on any network (None):
+        one network for each rail.
+        """
+        on = {"10.1.7.7": ["mlx5_1", "mlx5_3"], None: ["mlx5_0", "mlx5_1", "mlx5_2", "mlx5_3", "mlx5_4"]}
+        with patch.object(server, "rdma_devices_on", side_effect=lambda host, address=None: on[address]) as found:
+            yield found
+
+    @staticmethod
+    def _prefill(tmp_path, lima, nics, store=None, store_address=None):
+        """The docker run of a prefill worker on lima at TP=4 with *nics*, beside a decode worker on echo."""
+        nodes = [Node("lima", "10.20.0.180", 8, store_address=store_address, nics=nics), NODES[1]]
+        workers = placed_workers({"prefill": (Pool(1, 4), nodes[:1]), "decode": (Pool(1, 4), nodes[1:])})
+        hosts = [lima, _node_host("echo")]
+        with patch.object(server, "master_capacity", side_effect=[None, 0, 0]):
+            _deployment(
+                _node_host("echo"), workers, log_dir=tmp_path, hosts=hosts, store=store, address="10.20.0.146"
+            ).start()
+        (prefill,) = lima.docker_runs()
+        return prefill
+
+    def test_kv_and_store_traffic_take_the_gpus_rdma_devices_on_their_networks(self, tmp_path, lima_rails):
+        lima = _node_host("lima", rdma="mlx5_0:1", address="10.1.7.7")
+        nics = ("mlx5_0:1", "mlx5_1:1", "mlx5_2:1", "mlx5_3:2") * 2
+        store = MooncakeStore("32GB", protocol="rdma", device_name="mlx5_0")
+        prefill = self._prefill(tmp_path, lima, nics, store, store_address="10.1.7.7")
+        assert "UCX_NET_DEVICES=mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_3:2" in prefill
+        # Each rank sends its KV cache over its own GPU's device, through the hook installed first
+        assert "MOSAIC_GPU_NICS=mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_3:2" in prefill
+        assert prefill[-1].startswith(f"{server.GPU_NIC_HOOK_INSTALL} && printf")
+        # The store's traffic leaves from the worker's store address, on the first of them on its network
+        assert '"device_name": "mlx5_1"' in prefill[-1]
+        # The KV cache takes the devices with an address on any network, the store those on its address's
+        assert [call.args[1] for call in lima_rails.call_args_list] == [None, "10.1.7.7"]
+
+    def test_gpu_devices_without_an_address_fail_rather_than_share_one(self, tmp_path, lima_rails):
+        lima = _node_host("lima", rdma="mlx5_4:1")
+        shared = "lima: GPU devices mlx5_6:1 of the prefill worker have no IPv4 address and no InfiniBand port"
+        with pytest.raises(VllmError, match=shared):
+            self._prefill(tmp_path, lima, ("mlx5_6:1",) * 8, MooncakeStore("32GB", protocol="rdma"))
+        # It fails before anything starts
+        assert not lima.docker_runs()
+
+    def test_a_node_whose_address_has_no_rdma_device_keeps_tcp(self, tmp_path, lima_rails):
+        prefill = self._prefill(tmp_path, _node_host("lima"), ("mlx5_0:1",) * 8)
+        assert "UCX_NET_DEVICES=enp13s0f0np0" in prefill and "/dev/infiniband" not in prefill
+        lima_rails.assert_not_called()
+
+    def test_the_rdma_devices_on_an_addresss_network(self):
+        host = MagicMock()
+        host.run.return_value = CommandResult(0, IP_ADDR.stdout + "4: bond0    inet 10.30.1.14/16 scope global\n", "")
+        pairs = CommandResult(0, "mlx5_0 enp13s0f0np0\nmlx5_4 ens13f0np0\nmlx5_4 bond0\n", "")
+        infiniband = CommandResult(0, "mlx5_8\n", "")
+        host.shell.side_effect = lambda script: infiniband if script == server._INFINIBAND_DEVICES else pairs
+        assert server.rdma_devices_on(host, "10.20.0.180") == ["mlx5_0"]
+        # Through the bond over its interface
+        assert server.rdma_devices_on(host, "10.30.1.14") == ["mlx5_4"]
+        assert server.rdma_devices_on(host, "10.9.9.9") == []
+        # Without an address: those with an address on any network, and those on InfiniBand
+        assert server.rdma_devices_on(host) == ["mlx5_0", "mlx5_4", "mlx5_8"]
 
     def test_ucx_devices_given_in_env_are_kept(self, tmp_path):
         lima = _node_host("lima")

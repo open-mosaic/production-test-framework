@@ -59,10 +59,10 @@ MOONCAKE_VERSION_SCRIPT = (
     "if (d.metadata['Name'] or '').startswith('mooncake-transfer-engine')))"
 )
 
-#: One "device state rate" line per port, such as "mlx5_0 4: ACTIVE 400 Gb/sec (4X NDR)"
+#: One "device:port state rate" line per port, such as "mlx5_0:1 4: ACTIVE 400 Gb/sec (4X NDR)"
 RDMA_PORTS = (
     'for p in /sys/class/infiniband/*/ports/*; do [ -e "$p" ] || continue; d=${p%/ports/*}; '
-    'echo "${d##*/} $(cat "$p/state") $(cat "$p/rate")"; done'
+    'echo "${d##*/}:${p##*/} $(cat "$p/state") $(cat "$p/rate")"; done'
 )
 
 
@@ -115,13 +115,23 @@ def store_server_image(host: Host, version: str) -> str:
     )
 
 
+def rdma_ports(host: Host) -> dict[str, str]:
+    """
+    *host*'s RDMA devices with a link up, only the fastest when their speeds differ, each with its
+    fastest port with a link up as UCX names it (``mlx5_0:1``), by device, in order.
+    """
+    found: dict[str, tuple[str, float]] = {}
+    for line in host.shell(RDMA_PORTS).stdout.splitlines():
+        if port := re.match(r"((\S+?):\d+) \d+: ACTIVE ([\d.]+) Gb/sec", line):
+            if float(port[3]) > found.get(port[2], ("", 0.0))[1]:
+                found[port[2]] = (port[1], float(port[3]))
+    fastest = max((rate for _, rate in found.values()), default=0)
+    return {device: found[device][0] for device in sorted(found) if found[device][1] == fastest}
+
+
 def rdma_devices(host: Host) -> list[str]:
     """*host*'s RDMA devices with a link up, only the fastest when their speeds differ."""
-    rates: dict[str, float] = {}
-    for line in host.shell(RDMA_PORTS).stdout.splitlines():
-        if port := re.match(r"(\S+) \d+: ACTIVE ([\d.]+) Gb/sec", line):
-            rates[port[1]] = max(float(port[2]), rates.get(port[1], 0))
-    return sorted(device for device, rate in rates.items() if rate == max(rates.values()))
+    return list(rdma_ports(host))
 
 
 @dataclass(frozen=True)
@@ -164,8 +174,11 @@ class MooncakeStore:
         ]
 
     def device(self, rdma: str | None) -> str:
-        """The RDMA device named by *rdma*, a UCX device such as ``mlx5_0:1``, else *device_name*."""
-        return rdma.partition(":")[0] if rdma else self.device_name
+        """
+        The RDMA devices named by *rdma*, UCX devices such as ``mlx5_0:1`` separated by commas, else
+        *device_name*.
+        """
+        return ",".join(name.partition(":")[0] for name in rdma.split(",")) if rdma else self.device_name
 
     def client_command(self, rdma: str | None = None) -> list[str]:
         """The store server's client, over RDMA on *rdma*, its address's RDMA device, else on *device_name*."""

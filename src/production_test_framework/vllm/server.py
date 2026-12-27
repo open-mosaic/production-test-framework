@@ -18,6 +18,7 @@ import json
 import logging
 import re
 import shlex
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,6 +47,7 @@ from .mooncake_store import (
     MooncakeStore,
     master_capacity,
     mooncake_version,
+    rdma_ports,
     store_server_image,
 )
 from .push_patches import PushPatchError, push_heartbeat_image, push_router_image
@@ -79,6 +81,7 @@ __all__ = [
     "detect_gpus",
     "disaggregated_workers",
     "gpu_memory",
+    "gpu_nics",
     "hf_cache",
     "link_speeds",
     "needed_gpus",
@@ -119,6 +122,18 @@ PULL_KV_LEASE_S = 480
 CONTAINER_CUDA_CACHE = "/root/.nv/ComputeCache"
 #: The driver's largest allowed CUDA_CACHE_MAXSIZE.
 CUDA_CACHE_MAX_BYTES = 4 * 1024**3
+
+# The hook a vLLM container's Python imports to keep each rank on its own GPU's RDMA device
+GPU_NIC_HOOK = Path(__file__).parent / "gpu_nic" / "mosaic_gpu_nic.py"
+# Installs, in the Python that runs vllm (its script's #! line), the hook that keeps each rank on its GPU's RDMA
+# device; without it the ranks share the worker's devices
+GPU_NIC_HOOK_INSTALL = "{ $(sed -n '1s/^#!//p' \"$(command -v vllm)\") " + shlex.join([
+    "-c",
+    "import pathlib, sys, sysconfig; site = pathlib.Path(sysconfig.get_paths()['purelib']); "
+    "(site / 'mosaic_gpu_nic.py').write_text(sys.argv[1]); "
+    "(site / 'mosaic_gpu_nic.pth').write_text('import mosaic_gpu_nic\\n')",
+    GPU_NIC_HOOK.read_text(),
+]) + " || echo 'mosaic_gpu_nic: not installed, the ranks share the devices' >&2; }"  # fmt: skip
 
 ROUTER_IMAGE = "vllm/vllm-router:v0.1.17"
 #: Workers in each pool taken in turn, and no retries or circuit breaking, so a run measures the
@@ -228,6 +243,8 @@ class VllmWorker:
     address: str | None = None
     #: Where the store server reaches the worker, when not at *address*
     store_address: str | None = None
+    #: The RDMA device next to each of the worker's GPUs, as UCX names them, for its KV cache and store traffic
+    nics: tuple[str, ...] = ()
 
     @property
     def url(self) -> str:
@@ -351,12 +368,22 @@ class Node:
     A machine that disaggregated workers run on: *host* as ssh reaches it (HOST or USER@HOST), *address* where the
     other nodes reach it (the NIXL side channel, the KV transfers and the Mooncake store), and
     its *gpus*. *store_address*, if the store server is on another network, is where it reaches the machine.
+    *nics*, if given, are the RDMA devices next to each GPU, by GPU index, as UCX names them (:func:`gpu_nics`).
+    Raises :class:`VllmError` when they are not a device and port for each GPU.
     """
 
     host: str
     address: str
     gpus: int
     store_address: str | None = None
+    nics: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.nics and (len(self.nics) != self.gpus or not all(re.fullmatch(r"\S+:\d+", n) for n in self.nics)):
+            raise VllmError(
+                f"{self.host} lists {len(self.nics)} nics for {self.gpus} GPUs; give the RDMA device and port "
+                "of each GPU, in order, such as mlx5_0:1"
+            )
 
 
 def placed_workers(roles: dict[str, tuple[Pool, list[Node]]]) -> list[VllmWorker]:
@@ -386,7 +413,8 @@ def placed_workers(roles: dict[str, tuple[Pool, list[Node]]]) -> list[VllmWorker
             gpus = tuple(range(start, start + pool.tensor_parallel))
             port = WORKER_BASE_PORTS[role] + index
             hostname = Host(node.host).hostname
-            workers.append(VllmWorker(role, port, gpus, side_channel, hostname, node.address, node.store_address))
+            nics = tuple(node.nics[gpu] for gpu in gpus) if node.nics else ()
+            workers.append(VllmWorker(role, port, gpus, side_channel, hostname, node.address, node.store_address, nics))
     return workers
 
 
@@ -427,6 +455,80 @@ def rdma_device(host: Host, address: str) -> str | None:
         return None
     ports = host.shell(_RDMA_PORTS_OF, interface).stdout.split()
     return ports[0] if ports else None
+
+
+#: Each RDMA device with its network interfaces and those over them (a VLAN or a bond), one "device interface" line each
+_RDMA_INTERFACES = (
+    'for n in /sys/class/infiniband/*/device/net/*; do [ -e "$n" ] || continue; d=${n%/device/net/*}; '
+    'echo "${d##*/} ${n##*/}"; for u in "$n"/upper_*; do [ -e "$u" ] && echo "${d##*/} ${u##*/upper_}"; done; done'
+)
+
+#: ``nvidia-smi topo -m``'s links from a GPU to a NIC, nearest first: on the same PCIe switch, through
+#: several switches, through the CPU's host bridge, within its NUMA node, across NUMA nodes
+_PCIE_LINKS = ("PIX", "PXB", "PHB", "NODE", "SYS")
+
+
+def gpu_nics(host: Host) -> tuple[str, ...]:
+    """
+    The RDMA device next to each NVIDIA GPU on *host*, by GPU index, with its port as UCX names it
+    (``mlx5_0:1``): of the fastest devices with a link up (:func:`rdma_ports`), the nearest in
+    ``nvidia-smi topo -m``, on a tie the one the fewest GPUs before it took, then the first. Empty
+    when *host* has no such device or no NVIDIA GPU, or a GPU has none.
+    """
+    ports = rdma_ports(host)
+    if not ports:
+        return ()
+    found = host.run(["nvidia-smi", "topo", "-m"])
+    if not found.success:
+        return ()
+    text = re.sub(r"\x1b\[[0-9;]*m", "", found.stdout)
+    legend = dict(re.findall(r"^\s*(NIC\d+):\s*(\S+)\s*$", text, re.MULTILINE))
+    rows = [line.split() for line in text.splitlines() if line.strip()]
+    if not rows:
+        return ()
+    columns = [name for name in rows[0] if re.fullmatch(r"(GPU|NIC)\d+", name)]
+    taken: Counter[str] = Counter()
+    nics = []
+    for row in rows[1:]:
+        if not re.fullmatch(r"GPU\d+", row[0]):
+            continue
+        # How near each device is: its link's place in _PCIE_LINKS
+        near = {
+            legend[column]: _PCIE_LINKS.index(link)
+            for column, link in zip(columns, row[1:], strict=False)
+            if legend.get(column) in ports and link in _PCIE_LINKS
+        }
+        if not near:
+            return ()
+        nic = min(near, key=lambda d: (near[d], taken[d]))
+        taken[nic] += 1
+        nics.append(ports[nic])
+    return tuple(nics)
+
+
+#: Each RDMA device with a port on InfiniBand, one a line: it reaches other machines without an IP address
+_INFINIBAND_DEVICES = (
+    'for d in /sys/class/infiniband/*; do grep -qsx InfiniBand "$d"/ports/*/link_layer && echo "${d##*/}"; done'
+)
+
+
+def rdma_devices_on(host: Host, address: str | None = None) -> list[str]:
+    """
+    *host*'s RDMA devices whose interface has an address on the network of *address* there, or,
+    without *address*, an address on any network, and those on InfiniBand, which need none.
+    """
+    interfaces = ipv4_addresses(host)
+    infiniband: list[str] = []
+    if address is None:
+        on = {name for name, _ in interfaces}
+        infiniband = host.shell(_INFINIBAND_DEVICES).stdout.split()
+    else:
+        network = next((i.network for _, i in interfaces if str(i.ip) == address), None)
+        if network is None:
+            return []
+        on = {name for name, i in interfaces if i.ip in network}
+    pairs = (line.split() for line in host.shell(_RDMA_INTERFACES).stdout.splitlines())
+    return [device for device, interface in pairs if interface in on] + infiniband
 
 
 def hf_cache(host: Host, local_hf_home: str | None = None) -> str:
@@ -721,6 +823,10 @@ class VllmDeployment:
                 )
         if self.store and not self.store.host and self.address is None and any(w.address for w in self.workers):
             raise VllmError(f"workers on other nodes need {self.host}'s address to reach the Mooncake store's master")
+        # RDMA devices are found once a host or address, before anything starts: on another node they take ssh calls
+        rdma_of: dict[tuple[str, str], str | None] = {}
+        on_network: dict[tuple[str, str | None], list[str]] = {}
+        kv_rdma = [self._kv_rdma(worker, rdma_of, on_network) for worker in self.workers]
         if self.disaggregated and self.kv_transfer == "nixl-push":
             # The patched image runs on every host with a worker, and on this one for the store's master.
             hosts = {host.hostname: host for host in (self.host, *map(self.worker_host, self.workers))}
@@ -734,10 +840,9 @@ class VllmDeployment:
                 raise VllmError(str(exc)) from exc
         if self.store:
             self._start_store(self.store)
-        # Each host's flags, and each node address's RDMA device, are found once: on another node they take ssh calls
+        # Each host's flags are found once: on another node they take ssh calls
         shared: dict[str, list[str]] = {}
-        rdma_of: dict[tuple[str, str], str | None] = {}
-        for worker in self.workers:
+        for worker, rdma in zip(self.workers, kv_rdma, strict=True):
             host = self.worker_host(worker)
             argv = [
                 "vllm", "serve", self.model,
@@ -749,9 +854,7 @@ class VllmDeployment:
             ]  # fmt: skip
             if host.hostname not in shared:
                 shared[host.hostname] = self._shared_flags(host)
-            rdma = self._rdma_of(rdma_of, host, worker.address)
-            # The KV cache goes over the address's RDMA device unless env picks UCX's devices
-            ucx_rdma = rdma if "UCX_NET_DEVICES" not in self.env else None
+            ucx_rdma = ",".join(rdma) or None
             flags = [
                 *gpu_flags(self.vendor, worker.gpus),
                 *shared[host.hostname],
@@ -768,9 +871,17 @@ class VllmDeployment:
                 transfer = cpu_offload_config(transfer, self.cpu_offload)
             if ucx_rdma or (store and store.worker_flags()):
                 flags += RDMA_FLAGS
-            # The store's traffic leaves from the worker's address on the store server's network
+            # With a usable device for each GPU, each rank sends its KV cache over its GPU's alone
+            hook = ""
+            if ucx_rdma and worker.nics:
+                flags += ["--env", f"MOSAIC_GPU_NICS={','.join(worker.nics)}"]
+                hook = f"{GPU_NIC_HOOK_INSTALL} && "
+            # The store's traffic leaves from the worker's address on the store server's network, over one
+            # device, its first GPU's: Mooncake opens a client for each GPU, and over several devices transfers fail
             store_local = worker.store_address or worker.address
-            store_rdma = self._rdma_of(rdma_of, host, store_local)
+            store_rdma = None
+            if store:
+                store_rdma = next(iter(self._rdma_from(rdma_of, on_network, host, worker.nics, store_local)), None)
             if transfer:
                 argv += ["--kv-transfer-config", json.dumps(transfer)]
             if self.disaggregated:
@@ -789,6 +900,7 @@ class VllmDeployment:
                 if store
                 else shlex.join(argv)
             )
+            command = hook + command
             self._run_container(name, flags, self.image, ["-c", command], host)
         for name, worker in zip(self.worker_containers, self.workers, strict=True):
             self._wait_until_serving(name, worker.url, worker.gpus)
@@ -811,14 +923,58 @@ class VllmDeployment:
             self._run_container(router, flags, self.router_image, command)
             self._wait_until_serving(router, self.url)
 
-    def _rdma_of(self, found: dict[tuple[str, str], str | None], host: Host, address: str | None) -> str | None:
-        """:func:`rdma_device` of *address* on *host*, looked up once in *found*: on another node it takes ssh calls."""
-        if not address:
-            return None
-        key = (host.hostname, address)
-        if key not in found:
-            found[key] = rdma_device(host, address)
-        return found[key]
+    def _kv_rdma(
+        self,
+        worker: VllmWorker,
+        rdma_of: dict[tuple[str, str], str | None],
+        on_network: dict[tuple[str, str | None], list[str]],
+    ) -> tuple[str, ...]:
+        """
+        The RDMA devices *worker*'s KV cache goes over (:meth:`_rdma_from`, routed): its GPUs' devices,
+        else its address's; none when env picks UCX's devices. Raises :class:`VllmError` when its
+        machine lists nics and not each of them is usable, as its ranks would then share one.
+        """
+        if "UCX_NET_DEVICES" in self.env:
+            return ()
+        host = self.worker_host(worker)
+        rdma = self._rdma_from(rdma_of, on_network, host, worker.nics, worker.address, routed=True)
+        missing = [nic for nic in dict.fromkeys(worker.nics) if nic not in rdma]
+        if rdma and missing:
+            raise VllmError(
+                f"{host.hostname}: GPU devices {', '.join(missing)} of the {worker.role} worker have no IPv4 address "
+                "and no InfiniBand port; give them one, or drop the machine's nics from the profile"
+            )
+        return rdma
+
+    def _rdma_from(
+        self,
+        rdma_of: dict[tuple[str, str], str | None],
+        on_network: dict[tuple[str, str | None], list[str]],
+        host: Host,
+        nics: tuple[str, ...],
+        local: str | None,
+        routed: bool = False,
+    ) -> tuple[str, ...]:
+        """
+        The RDMA devices a worker's traffic leaves on from *local*, its address on *host*: those of
+        its GPUs' *nics* on that address's network, or with *routed* on any network (as with one
+        network for each rail, routed to each other), else the address's own; none when the address
+        has none. The lookups are kept in *rdma_of* and *on_network*, by host and address: on another node
+        they take ssh calls.
+        """
+        if not local:
+            return ()
+        key = (host.hostname, local)
+        if key not in rdma_of:
+            rdma_of[key] = rdma_device(host, local)
+        own = (rdma_of[key],) if rdma_of[key] else ()
+        if not (own and nics):
+            return own
+        address = None if routed else local
+        network = (host.hostname, address)
+        if network not in on_network:
+            on_network[network] = rdma_devices_on(host, address)
+        return tuple(dict.fromkeys(nic for nic in nics if nic.partition(":")[0] in on_network[network])) or own
 
     def _start_store(self, store: MooncakeStore) -> None:
         """
@@ -885,8 +1041,8 @@ class VllmDeployment:
         """
         The ``docker run`` env flags that make a worker placed on a node reachable at its address:
         NIXL's side channel and vLLM's own address there, and, unless *env* picks UCX's devices, its
-        KV cache transfers on *rdma*, the address's RDMA device on *host*, else over TCP on the
-        address's interface.
+        KV cache transfers on *rdma*, its GPUs' or its address's RDMA devices on *host*, else over
+        TCP on the address's interface.
         """
         if not worker.address:
             return []
