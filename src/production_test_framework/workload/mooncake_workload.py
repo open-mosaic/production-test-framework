@@ -45,6 +45,7 @@ __all__ = [
     "TraceWindow",
     "expected_hit_rate",
     "prefill_hits",
+    "replay_at_speed",
     "replayed_requests",
     "trace_window",
 ]
@@ -170,6 +171,23 @@ def trace_window(
                 window.replayed += 1
                 window.capped += max_osl is not None and int(request.get("output_length") or 0) > max_osl
     return window
+
+
+def replay_at_speed(trace: Path, start_ms: int, end_ms: int | None, speed: float, out: Path) -> int | None:
+    """
+    Write to *out* the requests of *trace* that arrive from *start_ms* to *end_ms*, inclusive, sent
+    *speed* times as fast: each one's time from *start_ms*, divided by *speed* and rounded down, is
+    its new ``timestamp``. Returns the window's end in *out* the same way, or None for no end.
+    Raises OSError or ValueError for an unreadable trace.
+    """
+
+    def scaled(ms: int) -> int:
+        return int((ms - start_ms) / speed)
+
+    with out.open("w", encoding="utf-8") as lines:
+        for request in replayed_requests(trace, start_ms, end_ms):
+            lines.write(json.dumps({**request, "timestamp": scaled(int(request["timestamp"]))}) + "\n")
+    return None if end_ms is None else scaled(end_ms)
 
 
 @dataclass

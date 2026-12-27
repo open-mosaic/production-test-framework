@@ -85,6 +85,22 @@ class TestTraceWindow:
         window = mooncake_workload.trace_window(_source(tmp_path), start_ms=1000, end_ms=2000, max_isl=8000)
         assert (window.requests, window.replayed, window.span_s) == (2, 1, 3.0)
 
+    @pytest.mark.parametrize(
+        ("start_ms", "end_ms", "speed", "requests", "end"),
+        [
+            (0, None, 2, [(0, [0]), (500, [0, 1]), (1000, [2]), (1500, [3])], None),
+            (1000, 3000, 0.3, [(0, [0, 1]), (3333, [2]), (6666, [3])], 6666),
+            (1000, 2000, 1, [(0, [0, 1]), (1000, [2])], 1000),
+        ],
+    )
+    def test_a_window_at_another_speed_keeps_its_requests_from_its_start(
+        self, tmp_path, start_ms, end_ms, speed, requests, end
+    ):
+        out = tmp_path / "at_speed.jsonl"
+        assert mooncake_workload.replay_at_speed(_source(tmp_path), start_ms, end_ms, speed, out) == end
+        written = [json.loads(line) for line in out.read_text().splitlines()]
+        assert [(request["timestamp"], request["hash_ids"]) for request in written] == requests
+
 
 class TestExpectedHitRate:
     """Prompts of whole 512-token blocks, each block's id a number; vLLM computes a prompt's last token."""
