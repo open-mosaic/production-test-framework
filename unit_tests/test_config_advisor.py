@@ -18,6 +18,7 @@ from production_test_framework.vllm.config_advisor import (
     Network,
     PrefillForecast,
     Replay,
+    SessionCall,
     Speeds,
     Targets,
     advise,
@@ -27,7 +28,10 @@ from production_test_framework.vllm.config_advisor import (
     forecast_prefill,
     kv_pool_tokens,
     rank_layouts,
+    rank_session_layouts,
     rate_requests,
+    session_calls,
+    session_requests,
 )
 from production_test_framework.vllm.model_fit import GIB, ModelFootprint
 
@@ -236,19 +240,34 @@ class TestForecastDecode:
     def test_the_kv_cache_push_delays_decode(self):
         # Prefill at once; each request decodes for 1 s, the second arriving just after the first ends
         replay = Replay(_requests(2, every_ms=1100))
-        speeds = Speeds({1: 1e12}, {1: 0.1}, 1.0)
+        # Decode calibrated on a run: not slowed further
+        speeds = Speeds({1: 1e12}, {1: 0.1}, 1.0, decode_counted=frozenset({1}))
         layout = Layout(1, 1, 1, 1)
 
         def keeps_up(network, link_s=0.0):
-            return config_advisor._keeps_up(
+            forecast = config_advisor._forecast_within(
                 replay, layout, {1: 1300}, speeds, Targets(), 1.0, network=network, link_s=link_s
             )
+            return forecast is not None
 
         assert keeps_up(None)
         # The first's KV cache takes 0.5 s to reach decode: the second takes room beside it on arrival
         assert not keeps_up(Network(1e12, 1, {(1, 1): {1: 0.5 / 1000}}))
         # The link may be busy 80% of the 1.1 s the requests arrive over
         assert not keeps_up(None, link_s=0.9)
+
+    def test_decode_timed_alone_is_slowed_unless_calibrated_on_a_run(self):
+        # Two requests 1.1 s apart, each writing 10 tokens: 1 s at 0.1 s a token, 1.3 s slowed
+        replay = Replay(_requests(2, every_ms=1100))
+        prefill = PrefillForecast(2000, 2000, [0.0, 0.0], 0.1, [0.0, 1.1])
+        alone = Speeds({1: 1e12}, {1: 0.1}, 1.0)
+        calibrated = replace(alone, decode_counted=frozenset({1}))
+        assert alone.decode_slowdown_at(1) == config_advisor.DECODE_SLOWDOWN == 1.3
+        assert calibrated.decode_slowdown_at(1) == 1.0
+        kv = functools.partial(config_advisor._decode_kv, replay, prefill, 1, 1, {1: 4000}, slow_down=1.0)
+        # Calibrated, one request at a time; slowed, the first still writes when the second arrives
+        assert kv(speeds=calibrated) == pytest.approx(1010 / 4000)
+        assert kv(speeds=alone) == pytest.approx(2020 / 4000)
 
     def test_decode_takes_room_for_a_prompt_when_it_arrives(self):
         # The second arrives at 0.5 s, while the first writes, but leaves prefill only at 2 s
@@ -283,10 +302,18 @@ class TestPushes:
         # Three 1000-token prompts 0.5 s apart on one worker at 10,000 tokens a second: 0.1 s each
         # alone; each push takes 1 s, so the second starts with one push in flight, the third with two
         replay = Replay(_requests(3, every_ms=500))
+        pushes = config_advisor._Pushes(1, [1000] * 3, lambda _flying: 1e-3, 1, compute_slowdown=0.1)
+        forecast = forecast_prefill(replay, workers=1, tokens_per_s=10_000, cache_tokens=10_000, pushes=pushes)
+        assert forecast.done_s == pytest.approx([1.1, 1.61, 2.12])
+        assert forecast.busy == pytest.approx((0.1 + 0.11 + 0.12) / 1.0)
+
+    def test_the_pushes_slow_a_prompt_down_at_most_so_much(self):
+        # As above, 50% slower a push in flight, but at most MAX_PUSH_SLOWDOWN times
+        replay = Replay(_requests(3, every_ms=500))
         pushes = config_advisor._Pushes(1, [1000] * 3, lambda _flying: 1e-3, 1, compute_slowdown=0.5)
         forecast = forecast_prefill(replay, workers=1, tokens_per_s=10_000, cache_tokens=10_000, pushes=pushes)
-        assert forecast.done_s == pytest.approx([1.1, 1.65, 2.2])
-        assert forecast.busy == pytest.approx((0.1 + 0.15 + 0.2) / 1.0)
+        assert config_advisor.MAX_PUSH_SLOWDOWN == 1.3
+        assert forecast.done_s == pytest.approx([1.1, 1.63, 2.13])
 
     def test_the_push_curve_for_the_pair_else_the_decode_size_else_the_link(self):
         network = Network(100.0, 1, {(2, 8): {1: 1.0, 4: 2.0}, (4, 4): {1: 3.0}})
@@ -378,7 +405,9 @@ class TestCalibrate:
         )
         # Requests do not overlap on decode: each holds 1010 of 10,100 tokens, and the run saw 20%
         assert (calibration.decode_kv_peak, calibration.measured_decode_kv_peak) == (pytest.approx(0.1), 0.2)
-        assert calibration.speeds == Speeds({1: 500}, {4: 0.01}, pytest.approx(2.0), pushes_counted=frozenset({1}))
+        assert calibration.speeds == Speeds(
+            {1: 500}, {4: 0.01}, pytest.approx(2.0), pushes_counted=frozenset({1}), decode_counted=frozenset({4})
+        )
 
     def test_an_overloaded_prefill_measures_no_kv_factor(self):
         calibration = calibrate(Replay(_requests()), [self.PREFILL], [self.DECODE], prefill_tp=1, decode_tp=1)
@@ -522,3 +551,91 @@ class TestRateRequests:
         best = rank_layouts(replay, cluster=Cluster(1, 4), pool_tokens=POOLS, speeds=SPEEDS)[0]
         assert best.layout == Layout(1, 3, 1, 1)
         assert best.capacity == pytest.approx(399 * 0.8 / 268, rel=0.01)
+
+
+def _row(session, index, prompt, prefix, output, first, last):
+    """A call in the format inference-perf's tracelab_trace_replay reads, its timing events at *first* and *last* s."""
+    return {
+        "session_id": session,
+        "round_index": index,
+        "input_tokens_total": prompt,
+        "prefix_tokens": prefix,
+        "output_tokens": output,
+        "timing_events": [
+            {"event_type": "user_message", "timestamp": f"2026-06-06T00:00:{first:06.3f}Z"},
+            {"event_type": "text", "timestamp": f"2026-06-06T00:00:{last:06.3f}Z"},
+        ],
+    }
+
+
+class TestSessions:
+    def test_calls_paused_from_the_last_event_before(self):
+        rows = [
+            [_row("s", 0, 1000, 0, 10, 1.0, 4.0), _row("s", 1, 1500, 1000, 20, 12.0, 15.0)],
+            [_row("t", 0, 7, 0, 1, 0, 1)],
+        ]
+        assert session_calls(rows, max_pause_s=5) == [
+            [SessionCall(1000, 0, 10, 0.0), SessionCall(1500, 1000, 20, 5.0)],
+            [SessionCall(7, 0, 1, 0.0)],
+        ]
+        assert session_calls(rows)[0][1].pause_s == 8.0
+
+    def test_calls_timed_as_inference_perf_times_them(self):
+        # The answer ends at its tool call, not the usage report written after the tool ran; the next
+        # call is sent at its last tool result
+        first, second = _row("s", 0, 1000, 0, 10, 1.0, 4.0), _row("s", 1, 1500, 1000, 20, 6.0, 15.0)
+        first["timing_events"] += [
+            {"event_type": "tool_call", "timestamp": "2026-06-06T00:00:05.000Z"},
+            {"event_type": "usage_report", "timestamp": "2026-06-06T00:00:09.000Z"},
+        ]
+        second["timing_events"].insert(1, {"event_type": "tool_result", "timestamp": "2026-06-06T00:00:08.000Z"})
+        assert session_calls([[first, second]])[0][1].pause_s == 3.0
+
+    def test_a_call_follows_the_previous_answer_and_its_pause_and_keeps_its_prefix(self):
+        sessions = [[SessionCall(1024, 0, 1), SessionCall(1536, 1024, 1, 2.0)], [SessionCall(512, 0, 1)]]
+        requests = session_requests(sessions, 1, lambda _request: 3.0)
+        # One at a time: the second call 3 s + 2 s after the first; the next session when the first ends
+        assert [r["timestamp"] for r in requests] == [0, 5000, 8000]
+        assert [r["call"] for r in requests] == [0, 1, 0]
+        first, second, other = (r["hash_ids"] for r in requests)
+        assert second[:2] == first and len(second) == 3 and not set(other) & set(second)
+        # Two at a time: both sessions start at once
+        assert [r["timestamp"] for r in session_requests(sessions, 2)] == [0, 0, 2000]
+
+    def test_capacity_is_the_most_sessions_at_once_prefill_keeps_up_with(self):
+        # Four calls of 1000 new tokens, 2 s of prefill each on one GPU, with 8 s pauses between them:
+        # a session keeps prefill about 25% busy, so 3 at once stay under 80% (70%), 4 do not (89%)
+        sessions = [[SessionCall(1000, 0, 10, 8.0)] * 4 for _ in range(40)]
+        best = rank_session_layouts(sessions, cluster=Cluster(1, 2), pool_tokens=POOLS, speeds=SPEEDS)[0]
+        assert best.layout == Layout(1, 1, 1, 1)
+        assert (best.capacity, best.limits) == (3, "prefill")
+        assert best.forecast.prefill_busy <= 0.8
+
+    def test_capacity_stops_at_the_first_count_that_misses_a_target(self, monkeypatch):
+        # Decode's peak KV cache depends on which sessions overlap: 3 at once miss the target where
+        # 4 to 6 meet it, so the capacity is 2, where a bisect of 1 to 6 would find 6
+        held = {1, 2, 4, 5, 6}
+        monkeypatch.setattr(config_advisor, "_session_replay", lambda _sessions, concurrent, *_: concurrent)
+        monkeypatch.setattr(
+            config_advisor,
+            "_forecast_within",
+            lambda concurrent, *_args, **_kwargs: Forecast(0.1, 0.0, 0.5) if concurrent in held else None,
+        )
+        option = config_advisor._session_option([], Layout(1, 1, 1, 1), 1, 1, 6, POOLS, SPEEDS, Targets(), None)
+        assert option is not None and option.capacity == 2
+
+    def test_only_workers_that_hold_the_served_context(self):
+        sessions = [[SessionCall(1000, 0, 10, 8.0)] * 4 for _ in range(40)]
+        pools = {1: 50_000, 2: 100_000}
+        ranked = rank_session_layouts(
+            sessions, cluster=Cluster(1, 4), pool_tokens=pools, speeds=SPEEDS, max_model_len=65_536
+        )
+        assert ranked and all(o.layout.prefill_tp == o.layout.decode_tp == 2 for o in ranked)
+
+    def test_decode_slows_with_the_requests_it_holds(self):
+        # Prefill takes no time; an answer's 100 tokens take 0.01 s a token alone, 0.1 s with two held
+        sessions = [[SessionCall(1, 0, 100)] for _ in range(4)]
+        speeds = Speeds({1: 1e12}, {1: 0.01}, 1.0, decode_by_load={1: {1: 0.01, 2: 0.1}}, decode_counted=frozenset({1}))
+        replay = config_advisor._session_replay(sessions, 2, Layout(1, 1, 1, 1), POOLS, speeds)
+        # The first answer, alone, takes 1 s; the second, beside it, 10 s: the next sessions start then
+        assert replay.arrival_s == pytest.approx([0.0, 0.0, 1.0, 10.0])

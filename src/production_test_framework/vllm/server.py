@@ -867,16 +867,7 @@ class VllmDeployment:
     ) -> None:
         """Start one worker's container, without waiting for it to answer."""
         host = self.worker_host(worker)
-        argv = [
-            "vllm", "serve", self.model,
-            "--port", str(worker.port),
-            "--tensor-parallel-size", str(len(worker.gpus)),
-            *benchmark_option_argv(
-                {key: json.dumps(value) if isinstance(value, dict) else value for key, value in self.args.items()}
-            ),
-        ]  # fmt: skip
-        if transfer := self._kv_transfer_config(worker):
-            argv += ["--kv-transfer-config", json.dumps(transfer)]
+        argv = self._worker_argv(worker)
         if host.hostname not in shared:
             shared[host.hostname] = self._shared_flags(host)
         ucx_rdma = ",".join(rdma) or None
@@ -911,6 +902,20 @@ class VllmDeployment:
                 argv, master=self.address if worker.address else None, local=local, rdma=rdma_device
             )
         self._run_container(name, flags, self.image, ["-c", hook + command], host)
+
+    def _worker_argv(self, worker: VllmWorker) -> list[str]:
+        """The worker's ``vllm serve`` command line: the model, its port and GPUs, the profile's flags."""
+        argv = [
+            "vllm", "serve", self.model,
+            "--port", str(worker.port),
+            "--tensor-parallel-size", str(len(worker.gpus)),
+            *benchmark_option_argv(
+                {key: json.dumps(value) if isinstance(value, dict) else value for key, value in self.args.items()}
+            ),
+        ]  # fmt: skip
+        if transfer := self._kv_transfer_config(worker):
+            argv += ["--kv-transfer-config", json.dumps(transfer)]
+        return argv
 
     def _kv_transfer_config(self, worker: VllmWorker) -> dict[str, Any] | None:
         """The worker's ``--kv-transfer-config``: its P/D connector, wrapped by the store's or CPU offload's."""

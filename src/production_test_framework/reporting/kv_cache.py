@@ -20,6 +20,7 @@ from ..agentx.server_metrics import (
     read_server_metrics,
     worker_kv_stats,
 )
+from ..vllm.kv_connectors import offloads
 from ..vllm.metrics import StoreTransfers
 from ..workload.mooncake_workload import ExpectedHitRate
 from .formatting import format_number
@@ -28,6 +29,7 @@ __all__ = [
     "handoff_rows",
     "hit_rate_rows",
     "kv_cache_usage_rows",
+    "kv_source_rows",
     "kv_transfer_rows",
     "mooncake_store_rows",
     "nixl_mode",
@@ -66,6 +68,15 @@ HIT_RATE_CAPTION = (
     "so it is the P to D handoff and not a cache hit."
 )
 
+SOURCE_TITLE = "Prompt tokens by KV cache source"
+SOURCE_CAPTION = (
+    "Each role's prompt tokens, by where their KV cache came from; each role's rows add up to its prompt tokens. "
+    "vLLM counts what a worker's KV connector loaded without saying from where, so the table names it by the "
+    "run's setup: on decode it came from prefill, on prefill, or the server when aggregated, from the Mooncake "
+    'store or from CPU offload, which a run never has both of. "-" marks a source the role does not have in this '
+    "run."
+)
+
 PREFIX_HIT_TITLE = "Prefix cache hit rate, expected and measured"
 PREFIX_HIT_CAPTION = (
     "Shares of all the prompt tokens of the prefill workers, or of the server when aggregated, so the store's "
@@ -77,7 +88,13 @@ PREFIX_HIT_CAPTION = (
     "moves hits from the GPU cache to the store."
 )
 #: How the hit rate tables name a Mooncake store and CPU offload, the KV cache beyond the GPU's
-STORE_TIER = {"tier": "store", "source": "the Mooncake store had", "column": "Mooncake store %", "note": ""}
+STORE_TIER = {
+    "tier": "store",
+    "source": "the Mooncake store had",
+    "column": "Mooncake store %",
+    "note": "",
+    "source_row": "Mooncake store",
+}
 CPU_OFFLOAD_TIER = {
     "tier": "CPU offload",
     "source": "it loaded from its own host memory (vLLM's OffloadingConnector)",
@@ -86,7 +103,10 @@ CPU_OFFLOAD_TIER = {
         " With CPU offload, its column is what the workers loaded from their host memory. The setup does not model "
         "CPU offload, so it has no CPU offload share or total."
     ),
+    "source_row": "CPU offload",
 }
+#: The KV connector rows of the prompt tokens by source table
+PREFILL_SOURCE, OTHER_SOURCE = "transferred from prefill", "other KV connector"
 
 HANDOFF_TITLE = "P to D handoff"
 HANDOFF_CAPTION = (
@@ -214,18 +234,24 @@ def _share(part: float, whole: float) -> str:
     return f"{100 * part / whole:.1f}" if whole > 0 else "-"
 
 
+def _role_totals(stats: Sequence[WorkerKvStats], roles: Mapping[str, str]) -> dict[str, tuple[float, ...]]:
+    """Each role's cached, transferred and computed prompt tokens, in the order its first worker comes."""
+    totals: dict[str, list[float]] = {}
+    for worker in stats:
+        if role := roles.get(worker.endpoint):
+            sums = totals.setdefault(role, [0.0, 0.0, 0.0])
+            for i, tokens in enumerate((worker.cached_tokens, worker.transferred_tokens, worker.computed_tokens)):
+                sums[i] += tokens
+    return {role: tuple(sums) for role, sums in totals.items()}
+
+
 def hit_rate_rows(stats: Sequence[WorkerKvStats], roles: Mapping[str, str], tier: bool) -> list[list[str]]:
     """
     ``(role, prompt tokens, prefix cache, tier hit rate, P to D handoff, computed)`` for each role
     in *roles*, where *tier* says the workers had a KV cache beyond the GPU's: a store or CPU offload.
     """
     rows = []
-    for role in dict.fromkeys(roles[w.endpoint] for w in stats if w.endpoint in roles):
-        workers = [w for w in stats if roles.get(w.endpoint) == role]
-        cached, transferred, computed = (
-            sum(getattr(w, name) for w in workers)
-            for name in ("cached_tokens", "transferred_tokens", "computed_tokens")
-        )
+    for role, (cached, transferred, computed) in _role_totals(stats, roles).items():
         total = cached + transferred + computed
         decode = role == "decode"
         if decode:
@@ -243,6 +269,53 @@ def hit_rate_rows(stats: Sequence[WorkerKvStats], roles: Mapping[str, str], tier
             ]
         )
     return rows
+
+
+def kv_source_rows(
+    stats: Sequence[WorkerKvStats], roles: Mapping[str, str], tier_source: str | None = None
+) -> tuple[list[str], list[list[str]]]:
+    """
+    The header and rows ``(source, then tokens and % for each role in *roles*)``: the GPU prefix
+    cache, the Mooncake store, CPU offload, transferred from prefill and computed, then the prompt
+    tokens. *tier_source* names the run's KV cache beyond the GPU's, its tier's ``source_row``, if
+    any. A worker's KV connector tokens came from prefill on decode, else from that tier (see
+    :func:`offloads`); the other KV connector row holds any that a role without one counted. A
+    source a role does not have is "-". No rows without roles.
+    """
+    totals = _role_totals(stats, roles)
+    header = ["source", *(f"{role} {unit}" for role in totals for unit in ("tokens", "%"))]
+    if not totals:
+        return header, []
+
+    def connector(role: str) -> str:
+        return (tier_source or OTHER_SOURCE) if offloads(role) else PREFILL_SOURCE
+
+    by_source = {
+        role: {
+            "GPU prefix cache": cached,
+            connector(role): transferred,
+            "computed": computed,
+            "prompt tokens": cached + transferred + computed,
+        }
+        for role, (cached, transferred, computed) in totals.items()
+    }
+
+    def cells(role: str, source: str) -> list[str]:
+        if (value := by_source[role].get(source)) is None:
+            return ["-", "-"]
+        return [format_number(value, ",.0f"), _share(value, by_source[role]["prompt tokens"])]
+
+    other = [OTHER_SOURCE] if any(by_source[role].get(OTHER_SOURCE) for role in totals) else []
+    sources = [
+        "GPU prefix cache",
+        STORE_TIER["source_row"],
+        CPU_OFFLOAD_TIER["source_row"],
+        PREFILL_SOURCE,
+        *other,
+        "computed",
+        "prompt tokens",
+    ]
+    return header, [[source, *(cell for role in totals for cell in cells(role, source))] for source in sources]
 
 
 def prefix_hit_rows(
@@ -411,9 +484,10 @@ def report_kv_cache(
     cpu_offload: bool = False,
 ) -> None:
     """
-    The KV cache usage table; for a disaggregated run, the hit rate by role, the transfers and the P
-    to D handoff; and a Mooncake *store*'s. Nothing without *stats* or *store*. *cpu_offload* says
-    the workers offloaded their KV cache to host memory, which the hit rates name in place of a store.
+    The KV cache usage table; for a disaggregated run, the hit rate by role, the prompt tokens by KV
+    cache source, the transfers and the P to D handoff; and a Mooncake *store*'s. Nothing without
+    *stats* or *store*. *cpu_offload* says the workers offloaded their KV cache to host memory, which
+    the hit rates name in place of a store.
     *roles* maps a worker's ``host:port`` to its role, shown in its own column when the run is
     disaggregated; see :func:`worker_roles` for those it leaves out. *store_transfers* is what the
     workers loaded and saved, where it was read before and after the run. *role_worker_gpus* is each
@@ -434,7 +508,8 @@ def report_kv_cache(
         reporter.note(USAGE_CAPTION + (EXPIRED_CAPTION if expiry else ""))
     names = CPU_OFFLOAD_TIER if cpu_offload else STORE_TIER
     tier = store is not None or cpu_offload
-    if rates := hit_rate_rows(stats, roles or {w.endpoint: "server" for w in stats if tier}, tier):
+    by_role = roles or {w.endpoint: "server" for w in stats if tier}
+    if rates := hit_rate_rows(stats, by_role, tier):
         hit = f"{names['tier']} hit rate %"
         reporter.table(
             ["role", "prompt tokens", "prefix cache %", hit, "P to D handoff %", "computed %"],
@@ -442,6 +517,11 @@ def report_kv_cache(
             title=HIT_RATE_TITLE,
         )
         reporter.note(HIT_RATE_CAPTION.format(**names))
+        reporter.table(
+            *kv_source_rows(stats, by_role, names["source_row"] if tier else None),
+            title=SOURCE_TITLE,
+        )
+        reporter.note(SOURCE_CAPTION)
     prefill = [w for w in stats if roles.get(w.endpoint) != "decode"]
     if expected_hits is not None and prefill:
         per_worker = role_worker_gpus.get("prefill" if roles else "server")

@@ -24,6 +24,7 @@ from production_test_framework.reporting.kv_cache import (
     HANDOFF_TITLE,
     HIT_RATE_TITLE,
     PREFIX_HIT_TITLE,
+    SOURCE_TITLE,
     STORE_FIRST_CAPTION,
     STORE_TITLE,
     TRANSFER_TITLE,
@@ -32,6 +33,7 @@ from production_test_framework.reporting.kv_cache import (
     handoff_rows,
     hit_rate_rows,
     kv_cache_usage_rows,
+    kv_source_rows,
     kv_transfer_rows,
     mooncake_store_rows,
     prefix_hit_rows,
@@ -219,16 +221,17 @@ class TestKvCacheReport:
         assert [call.kwargs["title"] for call in reporter.table.call_args_list] == [
             USAGE_TITLE,
             HIT_RATE_TITLE,
+            SOURCE_TITLE,
             TRANSFER_TITLE,
             HANDOFF_TITLE,
         ]
-        assert "pulls a request's KV cache" in reporter.note.call_args_list[2].args[0]
+        assert "pulls a request's KV cache" in reporter.note.call_args_list[3].args[0]
 
     def test_a_disaggregated_run_names_each_workers_role(self, tmp_path):
         reporter = MagicMock()
         stats = worker_kv_stats(_export(tmp_path, DISAGG))
         report_kv_cache(reporter, stats, {"node:8100": "prefill", "node:8200": "decode"})
-        usage, _, transfers, _ = reporter.table.call_args_list
+        usage, _, _, transfers, _ = reporter.table.call_args_list
         assert usage.args[0][:2] == ["role", "worker"] and transfers.args[0][:2] == ["role", "worker"]
         assert [row[:2] for row in usage.args[1]] == [["prefill", "node:8100"], ["decode", "node:8200"]]
         assert transfers.args[1] == [["decode", "node:8200", "30", "90.0", "4.5", "20.0", "1"]]
@@ -353,6 +356,7 @@ class TestMooncakeStore:
         assert [call.kwargs["title"] for call in reporter.table.call_args_list] == [
             USAGE_TITLE,
             HIT_RATE_TITLE,
+            SOURCE_TITLE,
             TRANSFER_TITLE,
             HANDOFF_TITLE,
             STORE_TITLE,
@@ -428,6 +432,43 @@ class TestRoles:
         report_kv_cache(reporter, stats, worker_roles(stats), store, cpu_offload=cpu_offload)
         (table,) = [c for c in reporter.table.call_args_list if c.kwargs["title"] == HIT_RATE_TITLE]
         assert (table.args[0][3], table.args[1][0][3]) == (column, prefill_hit)
+
+    @pytest.mark.parametrize(
+        "store, cpu_offload, store_row, cpu_row",
+        [
+            (True, False, ["Mooncake store", "300", "30.0", "-", "-"], ["CPU offload", "-", "-", "-", "-"]),
+            (False, True, ["Mooncake store", "-", "-", "-", "-"], ["CPU offload", "300", "30.0", "-", "-"]),
+        ],
+        ids=["store", "CPU offload"],
+    )
+    def test_prompt_tokens_by_source_name_the_runs_tier(self, tmp_path, store, cpu_offload, store_row, cpu_row):
+        stats = worker_kv_stats(_export(tmp_path, STORE))
+        tier = "Mooncake store" if store else "CPU offload" if cpu_offload else None
+        header, rows = kv_source_rows(stats, worker_roles(stats), tier)
+        assert header == ["source", "prefill tokens", "prefill %", "decode tokens", "decode %"]
+        assert rows == [
+            ["GPU prefix cache", "200", "20.0", "0", "0.0"],
+            store_row,
+            cpu_row,
+            ["transferred from prefill", "-", "-", "1,000", "100.0"],
+            ["computed", "500", "50.0", "0", "0.0"],
+            ["prompt tokens", "1,000", "100.0", "1,000", "100.0"],
+        ]
+
+    def test_prompt_tokens_by_source_keep_what_a_role_without_a_tier_loaded(self, tmp_path):
+        stats = worker_kv_stats(_export(tmp_path, STORE))
+        rows = {row[0]: row[1:] for row in kv_source_rows(stats, {w.endpoint: "server" for w in stats})[1]}
+        assert rows["other KV connector"] == ["1,300", "65.0"]
+        assert {rows[name][0] for name in ("Mooncake store", "CPU offload", "transferred from prefill")} == {"-"}
+        assert kv_source_rows(stats, {}) == (["source"], [])
+
+    def test_the_report_adds_prompt_tokens_by_source_with_a_column_pair_per_role(self, tmp_path):
+        reporter = MagicMock()
+        stats = worker_kv_stats(_export(tmp_path, STORE))
+        report_kv_cache(reporter, [stats[0]], None, MooncakeStoreStats(capacity_bytes=1e7))
+        (table,) = [c for c in reporter.table.call_args_list if c.kwargs["title"] == SOURCE_TITLE]
+        assert table.args[0] == ["source", "server tokens", "server %"]
+        assert table.args[1][1] == ["Mooncake store", "300", "30.0"]
 
     @pytest.mark.parametrize(
         "queued, time, rate",
@@ -616,7 +657,8 @@ class TestRecordedMetrics:
         workers = report_server_kv_cache(reporter, metrics, self.POWER, cpu_offload=cpu_offload)
         assert [w.endpoint for w in workers] == ["node:8100", "node:8200"]
         tables = {call.kwargs["title"]: call for call in reporter.table.call_args_list}
-        assert [USAGE_TITLE, HIT_RATE_TITLE, TRANSFER_TITLE, HANDOFF_TITLE] == [t for t in tables if t != STORE_TITLE]
+        expected = [USAGE_TITLE, HIT_RATE_TITLE, SOURCE_TITLE, TRANSFER_TITLE, HANDOFF_TITLE]
+        assert expected == [t for t in tables if t != STORE_TITLE]
         assert (STORE_TITLE in tables) is store_table and PREFIX_HIT_TITLE not in tables
         hit = tables[HIT_RATE_TITLE]
         assert (hit.args[0][3], hit.args[1][0][:1], hit.args[1][0][3]) == (column, ["prefill"], prefill_hit)
