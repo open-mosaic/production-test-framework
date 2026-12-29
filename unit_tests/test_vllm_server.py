@@ -574,7 +574,7 @@ def test_rdma_devices_are_the_fastest_with_a_link_on_their_port_with_one(ports, 
         assert rdma_devices(host) == list(fastest)
 
 
-#: nvidia-smi topo -m on a machine like elkn's, cut to 4 GPUs: two 100G NICs beside each pair, a
+#: nvidia-smi topo -m on an 8-GPU machine, cut to 4 GPUs: two 100G NICs beside each pair, a
 #: 25G NIC within the first NUMA node, the header underlined as nvidia-smi prints it
 TOPO = (
     "\x1b[4m\tGPU0\tGPU1\tGPU2\tGPU3\tNIC0\tNIC1\tNIC2\tNIC3\tNIC4\tCPU Affinity\tNUMA Affinity\x1b[0m\n"
@@ -616,7 +616,7 @@ def test_gpu_nics_are_the_nearest_fastest_devices_spread_over_the_gpus(fastest, 
 IP_ADDR = CommandResult(
     0,
     "1: lo    inet 127.0.0.1/8 scope host lo\n"
-    "2: enp13s0f0np0    inet 10.20.0.180/16 brd 10.20.255.255 scope global enp13s0f0np0\n"
+    "2: enp13s0f0np0    inet 192.168.0.180/16 brd 192.168.255.255 scope global enp13s0f0np0\n"
     "3: tailscale0    inet 100.74.87.91/32 scope global tailscale0\n",
     "",
 )
@@ -635,7 +635,7 @@ def _node_host(name, rdma=None, address=None):
     return host
 
 
-NODES = [Node("lima", "10.20.0.180", 8), Node("echo", "10.20.0.146", 8)]
+NODES = [Node("host2", "192.168.0.180", 8), Node("host1", "192.168.0.146", 8)]
 
 
 class TestNodes:
@@ -647,34 +647,34 @@ class TestNodes:
     def test_workers_fill_their_roles_nodes_in_order(self):
         workers = placed_workers({"prefill": (Pool(3, 2), NODES[:1]), "decode": (Pool(2, 4), NODES[1:])})
         assert [(w.role, w.hostname, w.gpus, w.port) for w in workers] == [
-            ("prefill", "lima", (0, 1), 8100),
-            ("prefill", "lima", (2, 3), 8101),
-            ("prefill", "lima", (4, 5), 8102),
-            ("decode", "echo", (0, 1, 2, 3), 8200),
-            ("decode", "echo", (4, 5, 6, 7), 8201),
+            ("prefill", "host2", (0, 1), 8100),
+            ("prefill", "host2", (2, 3), 8101),
+            ("prefill", "host2", (4, 5), 8102),
+            ("decode", "host1", (0, 1, 2, 3), 8200),
+            ("decode", "host1", (4, 5, 6, 7), 8201),
         ]
         assert [w.side_channel_port for w in workers] == [5600, 5601, 5602, 5603, 5604]
-        assert workers[0].router_url == "http://10.20.0.180:8100" and workers[0].url == "http://lima:8100"
+        assert workers[0].router_url == "http://192.168.0.180:8100" and workers[0].url == "http://host2:8100"
 
     def test_a_roles_workers_are_spread_over_its_nodes_in_turn(self):
         workers = placed_workers({"prefill": (Pool(2, 4), NODES), "decode": (Pool(2, 4), NODES)})
         assert [(w.role, w.hostname, w.gpus) for w in workers] == [
-            ("prefill", "lima", (0, 1, 2, 3)),
-            ("prefill", "echo", (0, 1, 2, 3)),
-            ("decode", "lima", (4, 5, 6, 7)),
-            ("decode", "echo", (4, 5, 6, 7)),
+            ("prefill", "host2", (0, 1, 2, 3)),
+            ("prefill", "host1", (0, 1, 2, 3)),
+            ("decode", "host2", (4, 5, 6, 7)),
+            ("decode", "host1", (4, 5, 6, 7)),
         ]
 
     def test_roles_sharing_a_node_share_its_gpus(self):
         workers = placed_workers({"prefill": (Pool(1, 4), NODES), "decode": (Pool(2, 4), NODES)})
         assert [(w.hostname, w.gpus) for w in workers] == [
-            ("lima", (0, 1, 2, 3)),
-            ("lima", (4, 5, 6, 7)),
-            ("echo", (0, 1, 2, 3)),
+            ("host2", (0, 1, 2, 3)),
+            ("host2", (4, 5, 6, 7)),
+            ("host1", (0, 1, 2, 3)),
         ]
 
     def test_workers_that_do_not_fit_their_nodes(self):
-        with pytest.raises(VllmError, match="3 decode workers at TP=4 do not fit the GPUs left on echo"):
+        with pytest.raises(VllmError, match="3 decode workers at TP=4 do not fit the GPUs left on host1"):
             placed_workers({"prefill": (Pool(1, 4), NODES[:1]), "decode": (Pool(3, 4), NODES[1:])})
 
     def test_a_worker_on_the_routers_host_alone_is_reached_there(self):
@@ -682,45 +682,45 @@ class TestNodes:
         assert worker.router_url == "http://localhost:8080"
 
     def test_the_interface_with_an_address(self):
-        host = _node_host("lima")
-        assert network_interface(host, "10.20.0.180") == "enp13s0f0np0"
-        assert network_interface(host, "10.20.0.1") is None
+        host = _node_host("host2")
+        assert network_interface(host, "192.168.0.180") == "enp13s0f0np0"
+        assert network_interface(host, "192.168.0.1") is None
 
     def test_each_worker_runs_on_its_node_and_the_router_reaches_them_at_their_addresses(self, tmp_path):
-        target, lima, echo = _node_host("november"), _node_host("lima"), _node_host("echo")
+        target, host2, host1 = _node_host("host4"), _node_host("host2"), _node_host("host1")
         workers = placed_workers({"prefill": (Pool(1, 4), NODES[:1]), "decode": (Pool(1, 4), NODES[1:])})
-        deployment = _deployment(target, workers, log_dir=tmp_path, hosts=[lima, echo], kv_transfer="nixl")
+        deployment = _deployment(target, workers, log_dir=tmp_path, hosts=[host2, host1], kv_transfer="nixl")
         deployment.start()
-        (prefill,), (decode,), (router,) = lima.docker_runs(), echo.docker_runs(), target.docker_runs()
-        assert "VLLM_NIXL_SIDE_CHANNEL_HOST=10.20.0.180" in prefill and "VLLM_HOST_IP=10.20.0.180" in prefill
-        assert "UCX_NET_DEVICES=enp13s0f0np0" in prefill and "VLLM_NIXL_SIDE_CHANNEL_HOST=10.20.0.146" in decode
+        (prefill,), (decode,), (router,) = host2.docker_runs(), host1.docker_runs(), target.docker_runs()
+        assert "VLLM_NIXL_SIDE_CHANNEL_HOST=192.168.0.180" in prefill and "VLLM_HOST_IP=192.168.0.180" in prefill
+        assert "UCX_NET_DEVICES=enp13s0f0np0" in prefill and "VLLM_NIXL_SIDE_CHANNEL_HOST=192.168.0.146" in decode
         command = router[router.index(server.ROUTER_IMAGE) + 1 :]
-        assert command[2:6] == ["--prefill", "http://10.20.0.180:8100", "--decode", "http://10.20.0.146:8200"]
-        assert ["mkdir", "-p", "/home/alice/.cache/vllm-cuda"] in lima.commands
+        assert command[2:6] == ["--prefill", "http://192.168.0.180:8100", "--decode", "http://192.168.0.146:8200"]
+        assert ["mkdir", "-p", "/home/alice/.cache/vllm-cuda"] in host2.commands
         with patch.object(server, "force_remove_container") as remove:
             deployment.stop()
-        assert [call.kwargs["host"] for call in remove.call_args_list] == [lima, echo, target]
+        assert [call.kwargs["host"] for call in remove.call_args_list] == [host2, host1, target]
 
     def test_a_push_builds_the_patched_image_on_each_workers_host_and_the_target(self, tmp_path):
-        target, lima, echo = _node_host("november"), _node_host("lima"), _node_host("echo")
+        target, host2, host1 = _node_host("host4"), _node_host("host2"), _node_host("host1")
         workers = placed_workers({"prefill": (Pool(1, 4), NODES[:1]), "decode": (Pool(1, 4), NODES[1:])})
-        deployment = _deployment(target, workers, log_dir=tmp_path, hosts=[lima, echo], kv_transfer="nixl-push")
+        deployment = _deployment(target, workers, log_dir=tmp_path, hosts=[host2, host1], kv_transfer="nixl-push")
         base = deployment.image
         with (
             patch.object(server, "push_heartbeat_image", return_value="patched:1") as build,
             patch.object(server, "push_router_image", return_value="router-patched:1") as build_router,
         ):
             deployment.start()
-        assert [call.args for call in build.call_args_list] == [(target, base), (lima, base), (echo, base)]
+        assert [call.args for call in build.call_args_list] == [(target, base), (host2, base), (host1, base)]
         build_router.assert_called_once_with(target, server.ROUTER_IMAGE)
-        (prefill,), (decode,) = lima.docker_runs(), echo.docker_runs()
+        (prefill,), (decode,) = host2.docker_runs(), host1.docker_runs()
         assert "patched:1" in prefill and "patched:1" in decode
 
     def test_kv_transfers_take_the_addresss_rdma_device_when_it_has_one(self, tmp_path):
-        lima, echo = _node_host("lima", rdma="mlx5_0:1"), _node_host("echo")
+        host2, host1 = _node_host("host2", rdma="mlx5_0:1"), _node_host("host1")
         workers = placed_workers({"prefill": (Pool(1, 4), NODES[:1]), "decode": (Pool(1, 4), NODES[1:])})
-        _deployment(_node_host("november"), workers, log_dir=tmp_path, hosts=[lima, echo], kv_transfer="nixl").start()
-        (prefill,), (decode,) = lima.docker_runs(), echo.docker_runs()
+        _deployment(_node_host("host4"), workers, log_dir=tmp_path, hosts=[host2, host1], kv_transfer="nixl").start()
+        (prefill,), (decode,) = host2.docker_runs(), host1.docker_runs()
         assert "UCX_NET_DEVICES=mlx5_0:1" in prefill and "/dev/infiniband" in prefill and "IPC_LOCK" in prefill
         # Without an RDMA device the container gets none
         assert "/dev/infiniband" not in decode
@@ -729,15 +729,15 @@ class TestNodes:
         host = MagicMock()
         host.run.return_value = IP_ADDR
         host.shell.return_value = CommandResult(0, "mlx5_1:1\n", "")
-        assert server.rdma_device(host, "10.20.0.180") == "mlx5_1:1"
+        assert server.rdma_device(host, "192.168.0.180") == "mlx5_1:1"
         script, interface = host.shell.call_args.args
         assert '/sys/class/net/"$1"/lower_*/device/infiniband/*' in script and interface == "enp13s0f0np0"
         host.shell.return_value = CommandResult(0, "", "")
-        assert server.rdma_device(host, "10.20.0.180") is None
+        assert server.rdma_device(host, "192.168.0.180") is None
         assert server.rdma_device(host, "10.9.9.9") is None
 
     def test_each_worker_gets_the_rdma_devices_of_its_gpus(self):
-        nodes = [Node("lima", "10.20.0.180", 8, nics=tuple(f"mlx5_{i // 2}:1" for i in range(8))), NODES[1]]
+        nodes = [Node("host2", "192.168.0.180", 8, nics=tuple(f"mlx5_{i // 2}:1" for i in range(8))), NODES[1]]
         workers = placed_workers({"prefill": (Pool(2, 2), nodes[:1]), "decode": (Pool(1, 8), nodes[1:])})
         assert [w.nics for w in workers] == [("mlx5_0:1",) * 2, ("mlx5_1:1",) * 2, ()]
         workers = placed_workers({"prefill": (Pool(1, 4), nodes[:1]), "decode": (Pool(1, 8), nodes[1:])})
@@ -745,37 +745,37 @@ class TestNodes:
 
     @pytest.mark.parametrize("nics", [("mlx5_0:1",), ("mlx5_0",) * 8], ids=["one for 8 GPUs", "no port"])
     def test_nics_are_a_device_and_port_for_each_gpu(self, nics):
-        with pytest.raises(VllmError, match=f"lima lists {len(nics)} nics for 8 GPUs"):
-            Node("lima", "10.20.0.180", 8, nics=nics)
+        with pytest.raises(VllmError, match=f"host2 lists {len(nics)} nics for 8 GPUs"):
+            Node("host2", "192.168.0.180", 8, nics=nics)
 
     @pytest.fixture
     def lima_rails(self):
         """
-        lima's devices on the store's rail 10.1.7/24, and those with an address on any network (None):
+        host2's devices on the store's rail 10.77.7/24, and those with an address on any network (None):
         one network for each rail.
         """
-        on = {"10.1.7.7": ["mlx5_1", "mlx5_3"], None: ["mlx5_0", "mlx5_1", "mlx5_2", "mlx5_3", "mlx5_4"]}
+        on = {"10.77.7.7": ["mlx5_1", "mlx5_3"], None: ["mlx5_0", "mlx5_1", "mlx5_2", "mlx5_3", "mlx5_4"]}
         with patch.object(server, "rdma_devices_on", side_effect=lambda host, address=None: on[address]) as found:
             yield found
 
     @staticmethod
-    def _prefill(tmp_path, lima, nics, store=None, store_address=None):
-        """The docker run of a prefill worker on lima at TP=4 with *nics*, beside a decode worker on echo."""
-        nodes = [Node("lima", "10.20.0.180", 8, store_address=store_address, nics=nics), NODES[1]]
+    def _prefill(tmp_path, host2, nics, store=None, store_address=None):
+        """The docker run of a prefill worker on host2 at TP=4 with *nics*, beside a decode worker on host1."""
+        nodes = [Node("host2", "192.168.0.180", 8, store_address=store_address, nics=nics), NODES[1]]
         workers = placed_workers({"prefill": (Pool(1, 4), nodes[:1]), "decode": (Pool(1, 4), nodes[1:])})
-        hosts = [lima, _node_host("echo")]
+        hosts = [host2, _node_host("host1")]
         with patch.object(server, "master_capacity", side_effect=[None, 0, 0]):
             _deployment(
-                _node_host("echo"), workers, log_dir=tmp_path, hosts=hosts, store=store, address="10.20.0.146"
+                _node_host("host1"), workers, log_dir=tmp_path, hosts=hosts, store=store, address="192.168.0.146"
             ).start()
-        (prefill,) = lima.docker_runs()
+        (prefill,) = host2.docker_runs()
         return prefill
 
     def test_kv_and_store_traffic_take_the_gpus_rdma_devices_on_their_networks(self, tmp_path, lima_rails):
-        lima = _node_host("lima", rdma="mlx5_0:1", address="10.1.7.7")
+        host2 = _node_host("host2", rdma="mlx5_0:1", address="10.77.7.7")
         nics = ("mlx5_0:1", "mlx5_1:1", "mlx5_2:1", "mlx5_3:2") * 2
         store = MooncakeStore("32GB", protocol="rdma", device_name="mlx5_0")
-        prefill = self._prefill(tmp_path, lima, nics, store, store_address="10.1.7.7")
+        prefill = self._prefill(tmp_path, host2, nics, store, store_address="10.77.7.7")
         assert "UCX_NET_DEVICES=mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_3:2" in prefill
         # Each rank sends its KV cache over its own GPU's device, through the hook installed first
         assert "MOSAIC_GPU_NICS=mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_3:2" in prefill
@@ -783,143 +783,145 @@ class TestNodes:
         # The store's traffic leaves from the worker's store address, on the first of them on its network
         assert '"device_name": "mlx5_1"' in prefill[-1]
         # The KV cache takes the devices with an address on any network, the store those on its address's
-        assert [call.args[1] for call in lima_rails.call_args_list] == [None, "10.1.7.7"]
+        assert [call.args[1] for call in lima_rails.call_args_list] == [None, "10.77.7.7"]
 
     def test_gpu_devices_without_an_address_fail_rather_than_share_one(self, tmp_path, lima_rails):
-        lima = _node_host("lima", rdma="mlx5_4:1")
-        shared = "lima: GPU devices mlx5_6:1 of the prefill worker have no IPv4 address and no InfiniBand port"
+        host2 = _node_host("host2", rdma="mlx5_4:1")
+        shared = "host2: GPU devices mlx5_6:1 of the prefill worker have no IPv4 address and no InfiniBand port"
         with pytest.raises(VllmError, match=shared):
-            self._prefill(tmp_path, lima, ("mlx5_6:1",) * 8, MooncakeStore("32GB", protocol="rdma"))
+            self._prefill(tmp_path, host2, ("mlx5_6:1",) * 8, MooncakeStore("32GB", protocol="rdma"))
         # It fails before anything starts
-        assert not lima.docker_runs()
+        assert not host2.docker_runs()
 
     def test_a_node_whose_address_has_no_rdma_device_keeps_tcp(self, tmp_path, lima_rails):
-        prefill = self._prefill(tmp_path, _node_host("lima"), ("mlx5_0:1",) * 8)
+        prefill = self._prefill(tmp_path, _node_host("host2"), ("mlx5_0:1",) * 8)
         assert "UCX_NET_DEVICES=enp13s0f0np0" in prefill and "/dev/infiniband" not in prefill
         lima_rails.assert_not_called()
 
     def test_the_rdma_devices_on_an_addresss_network(self):
         host = MagicMock()
-        host.run.return_value = CommandResult(0, IP_ADDR.stdout + "4: bond0    inet 10.30.1.14/16 scope global\n", "")
+        host.run.return_value = CommandResult(0, IP_ADDR.stdout + "4: bond0    inet 172.16.1.14/16 scope global\n", "")
         pairs = CommandResult(0, "mlx5_0 enp13s0f0np0\nmlx5_4 ens13f0np0\nmlx5_4 bond0\n", "")
         infiniband = CommandResult(0, "mlx5_8\n", "")
         host.shell.side_effect = lambda script: infiniband if script == server._INFINIBAND_DEVICES else pairs
-        assert server.rdma_devices_on(host, "10.20.0.180") == ["mlx5_0"]
+        assert server.rdma_devices_on(host, "192.168.0.180") == ["mlx5_0"]
         # Through the bond over its interface
-        assert server.rdma_devices_on(host, "10.30.1.14") == ["mlx5_4"]
+        assert server.rdma_devices_on(host, "172.16.1.14") == ["mlx5_4"]
         assert server.rdma_devices_on(host, "10.9.9.9") == []
         # Without an address: those with an address on any network, and those on InfiniBand
         assert server.rdma_devices_on(host) == ["mlx5_0", "mlx5_4", "mlx5_8"]
 
     def test_ucx_devices_given_in_env_are_kept(self, tmp_path):
-        lima = _node_host("lima")
+        host2 = _node_host("host2")
         workers = placed_workers({"prefill": (Pool(1, 4), NODES[:1]), "decode": (Pool(1, 4), NODES[:1])})
         env = {"UCX_NET_DEVICES": "mlx5_0:1"}
-        _deployment(_node_host("november"), workers, log_dir=tmp_path, hosts=[lima], env=env).start()
-        prefill, _ = lima.docker_runs()
+        _deployment(_node_host("host4"), workers, log_dir=tmp_path, hosts=[host2], env=env).start()
+        prefill, _ = host2.docker_runs()
         assert "UCX_NET_DEVICES=mlx5_0:1" in prefill and not any(
             part.startswith("UCX_NET_DEVICES=enp") for part in prefill
         )
 
     def test_workers_on_nodes_reach_the_stores_master_at_its_address(self, tmp_path):
-        target, lima = _node_host("echo"), _node_host("lima")
+        target, host2 = _node_host("host1"), _node_host("host2")
         workers = placed_workers({"prefill": (Pool(1, 4), NODES[:1]), "decode": (Pool(1, 4), NODES[1:])})
         store = MooncakeStore("32GB")
         with patch.object(server, "master_capacity", side_effect=[None, 0, 0]):
-            _deployment(target, workers, log_dir=tmp_path, hosts=[lima], store=store, address="10.20.0.146").start()
-        (prefill,) = lima.docker_runs()
-        assert '"master_server_address": "10.20.0.146:50051"' in prefill[-1]
+            _deployment(target, workers, log_dir=tmp_path, hosts=[host2], store=store, address="192.168.0.146").start()
+        (prefill,) = host2.docker_runs()
+        assert '"master_server_address": "192.168.0.146:50051"' in prefill[-1]
 
     def test_a_store_over_rdma_uses_each_nodes_own_device(self, tmp_path):
-        target, lima = _node_host("echo"), _node_host("lima", rdma="mlx5_4:1")
+        target, host2 = _node_host("host1"), _node_host("host2", rdma="mlx5_4:1")
         workers = placed_workers({"prefill": (Pool(1, 4), NODES[:1]), "decode": (Pool(1, 4), NODES[1:])})
         store = MooncakeStore("32GB", protocol="rdma", device_name="mlx5_0")
         with patch.object(server, "master_capacity", side_effect=[None, 0, 0]):
-            _deployment(target, workers, log_dir=tmp_path, hosts=[lima], store=store, address="10.20.0.146").start()
-        (prefill,) = lima.docker_runs()
+            _deployment(target, workers, log_dir=tmp_path, hosts=[host2], store=store, address="192.168.0.146").start()
+        (prefill,) = host2.docker_runs()
         assert '"device_name": "mlx5_4"' in prefill[-1] and prefill.count("/dev/infiniband") == 1
-        assert '"local_hostname": "10.20.0.180"' in prefill[-1]
+        assert '"local_hostname": "192.168.0.180"' in prefill[-1]
 
     def test_workers_on_nodes_need_the_masters_address(self, tmp_path):
         workers = placed_workers({"prefill": (Pool(1, 4), NODES[:1]), "decode": (Pool(1, 4), NODES[1:])})
-        deployment = _deployment(_node_host("echo"), workers, log_dir=tmp_path, store=MooncakeStore())
+        deployment = _deployment(_node_host("host1"), workers, log_dir=tmp_path, store=MooncakeStore())
         with pytest.raises(VllmError, match="address to reach the Mooncake store's master"):
             deployment.start()
 
     @pytest.fixture
     def store_server(self):
-        """reti, a store server whose master counts no memory until its client starts, then 100 GB."""
-        reti = _node_host("reti", rdma="mlx5_2:1", address="10.1.7.100")
+        """storehost, a store server whose master counts no memory until its client starts, then 100 GB."""
+        storehost = _node_host("storehost", rdma="mlx5_2:1", address="10.77.7.100")
         with (
             patch.object(server, "mooncake_version", return_value="0.3.14") as version,
             patch.object(server, "store_server_image", return_value="mooncake-store-0.3.14:built") as image,
             patch.object(server, "master_capacity", side_effect=[None, 0, 100 << 30]) as capacity,
         ):
-            yield reti, version, image, capacity
+            yield storehost, version, image, capacity
 
     def test_a_store_server_holds_the_memory_and_the_workers_none(self, tmp_path, store_server):
-        reti, version, image, _ = store_server
-        target, lima = _node_host("echo"), _node_host("lima", rdma="mlx5_4:1")
+        storehost, version, image, _ = store_server
+        target, host2 = _node_host("host1"), _node_host("host2", rdma="mlx5_4:1")
         workers = placed_workers({"prefill": (Pool(1, 4), NODES[:1]), "decode": (Pool(1, 4), NODES[1:])})
-        store = MooncakeStore("100GB", "rdma", host="reti", address="10.1.7.100", master_port=50151, metrics_port=9103)
-        _deployment(target, workers, log_dir=tmp_path, hosts=[lima, reti], store=store).start()
-        master, client = reti.docker_runs()
+        store = MooncakeStore(
+            "100GB", "rdma", host="storehost", address="10.77.7.100", master_port=50151, metrics_port=9103
+        )
+        _deployment(target, workers, log_dir=tmp_path, hosts=[host2, storehost], store=store).start()
+        master, client = storehost.docker_runs()
         assert master[-4:-2] == ["mooncake-store-0.3.14:built", "--rpc_port=50151"] and "--metrics_port=9103" in master
         assert client[client.index("--entrypoint") + 1] == "mooncake_client" and "/dev/infiniband" in client
-        assert {"--host=10.1.7.100", "--port=50152", "--device_names=mlx5_2", "--global_segment_size=100GB"} <= set(
+        assert {"--host=10.77.7.100", "--port=50152", "--device_names=mlx5_2", "--global_segment_size=100GB"} <= set(
             client
         )
-        assert "--master_server_address=10.1.7.100:50151" in client
-        (prefill,) = lima.docker_runs()
-        assert '"master_server_address": "10.1.7.100:50151"' in prefill[-1]
+        assert "--master_server_address=10.77.7.100:50151" in client
+        (prefill,) = host2.docker_runs()
+        assert '"master_server_address": "10.77.7.100:50151"' in prefill[-1]
         assert '"mode": "standalone-store"' in prefill[-1] and '"global_segment_size": 0' in prefill[-1]
         assert not any("mooncake_master" in run for run in target.docker_runs())
         # The store server's Mooncake is the one in the workers' image, read where a worker runs
-        assert version.call_args.args[0] is lima and image.call_args.args == (reti, "0.3.14")
+        assert version.call_args.args[0] is host2 and image.call_args.args == (storehost, "0.3.14")
 
     def test_workers_reach_a_store_server_at_their_store_address(self, tmp_path, store_server):
-        reti, *_ = store_server
-        lima = _node_host("lima", rdma="mlx5_7:1", address="10.1.7.7")
-        nodes = [Node("lima", "10.20.0.180", 8, store_address="10.1.7.7"), NODES[1]]
+        storehost, *_ = store_server
+        host2 = _node_host("host2", rdma="mlx5_7:1", address="10.77.7.7")
+        nodes = [Node("host2", "192.168.0.180", 8, store_address="10.77.7.7"), NODES[1]]
         workers = placed_workers({"prefill": (Pool(1, 4), nodes[:1]), "decode": (Pool(1, 4), nodes[1:])})
-        store = MooncakeStore("100GB", "rdma", host="reti", address="10.1.7.100")
-        _deployment(_node_host("echo"), workers, log_dir=tmp_path, hosts=[lima, reti], store=store).start()
-        (prefill,) = lima.docker_runs()
-        assert '"local_hostname": "10.1.7.7"' in prefill[-1] and '"device_name": "mlx5_7"' in prefill[-1]
-        assert "VLLM_HOST_IP=10.20.0.180" in prefill
+        store = MooncakeStore("100GB", "rdma", host="storehost", address="10.77.7.100")
+        _deployment(_node_host("host1"), workers, log_dir=tmp_path, hosts=[host2, storehost], store=store).start()
+        (prefill,) = host2.docker_runs()
+        assert '"local_hostname": "10.77.7.7"' in prefill[-1] and '"device_name": "mlx5_7"' in prefill[-1]
+        assert "VLLM_HOST_IP=192.168.0.180" in prefill
 
     def test_a_store_server_whose_client_mounts_nothing_fails(self, tmp_path, store_server):
-        reti, *_, capacity = store_server
+        storehost, *_, capacity = store_server
         capacity.side_effect = [None, 0, 0]
         workers = placed_workers({"prefill": (Pool(1, 4), NODES[:1]), "decode": (Pool(1, 4), NODES[1:])})
-        store = MooncakeStore(host="reti", address="10.1.7.100")
-        hosts = [_node_host("lima"), reti]
-        deployment = _deployment(_node_host("echo"), workers, log_dir=tmp_path, hosts=hosts, store=store)
+        store = MooncakeStore(host="storehost", address="10.77.7.100")
+        hosts = [_node_host("host2"), storehost]
+        deployment = _deployment(_node_host("host1"), workers, log_dir=tmp_path, hosts=hosts, store=store)
         with pytest.raises(VllmError, match="counts no memory from its client; the log of vllm-mooncake-store-"):
             deployment.start()
 
     def test_workers_on_the_target_alone_cannot_use_a_store_server(self, tmp_path):
-        store = MooncakeStore(host="reti", address="10.1.7.100")
-        deployment = _deployment(_node_host("echo"), aggregated_workers(8080, 1), log_dir=tmp_path, store=store)
+        store = MooncakeStore(host="storehost", address="10.77.7.100")
+        deployment = _deployment(_node_host("host1"), aggregated_workers(8080, 1), log_dir=tmp_path, store=store)
         with pytest.raises(VllmError, match="need addresses it reaches them at: place them on nodes"):
             deployment.start()
 
     def test_an_image_docker_cannot_run_names_why(self, tmp_path):
-        lima = _node_host("lima")
-        lima.replies["docker run --rm"] = CommandResult(1, "", "Error: pull access denied for vllm/x")
+        host2 = _node_host("host2")
+        host2.replies["docker run --rm"] = CommandResult(1, "", "Error: pull access denied for vllm/x")
         workers = placed_workers({"prefill": (Pool(1, 4), NODES[:1]), "decode": (Pool(1, 4), NODES[1:])})
-        store = MooncakeStore(host="reti", address="10.1.7.100")
+        store = MooncakeStore(host="storehost", address="10.77.7.100")
         deployment = _deployment(
-            _node_host("echo"), workers, log_dir=tmp_path, hosts=[lima, _node_host("reti")], store=store
+            _node_host("host1"), workers, log_dir=tmp_path, hosts=[host2, _node_host("storehost")], store=store
         )
         with (
             patch.object(server, "master_capacity", return_value=None),
-            pytest.raises(VllmError, match="could not read the Mooncake version in .* on lima: Error: pull access"),
+            pytest.raises(VllmError, match="could not read the Mooncake version in .* on host2: Error: pull access"),
         ):
             deployment.start()
 
     def test_a_store_server_needs_its_address(self, tmp_path):
         workers = placed_workers({"prefill": (Pool(1, 4), NODES[:1]), "decode": (Pool(1, 4), NODES[1:])})
-        deployment = _deployment(_node_host("echo"), workers, log_dir=tmp_path, store=MooncakeStore(host="reti"))
-        with pytest.raises(VllmError, match="store's server reti needs the address workers"):
+        deployment = _deployment(_node_host("host1"), workers, log_dir=tmp_path, store=MooncakeStore(host="storehost"))
+        with pytest.raises(VllmError, match="store's server storehost needs the address workers"):
             deployment.start()

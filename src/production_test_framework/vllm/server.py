@@ -808,8 +808,26 @@ class VllmDeployment:
         port = urlparse(self.url).port
         if port is None:
             raise VllmError(f"no server answering at {self.url}/v1/models, and it has no port to start one on")
-        connector = KV_CONNECTORS.get(self.kv_transfer)
-        if self.disaggregated and connector is None:
+        self._check_layout()
+        # RDMA devices are found once a host or address, before anything starts: on another node they take ssh calls
+        rdma_of: dict[tuple[str, str], str | None] = {}
+        on_network: dict[tuple[str, str | None], list[str]] = {}
+        kv_rdma = [self._kv_rdma(worker, rdma_of, on_network) for worker in self.workers]
+        self._prepare_images()
+        if self.store:
+            self._start_store(self.store)
+        # Each host's flags are found once: on another node they take ssh calls
+        shared: dict[str, list[str]] = {}
+        for worker, rdma in zip(self.workers, kv_rdma, strict=True):
+            self._start_worker(worker, rdma, shared, rdma_of, on_network)
+        for name, worker in zip(self.worker_containers, self.workers, strict=True):
+            self._wait_until_serving(name, worker.url, worker.gpus)
+        if self.disaggregated:
+            self._start_router(port)
+
+    def _check_layout(self) -> None:
+        """Check the deployment before anything starts. Raises :class:`VllmError` if it cannot."""
+        if self.disaggregated and self.kv_transfer not in KV_CONNECTORS:
             raise VllmError(f"kv_transfer {self.kv_transfer!r} is not one of {', '.join(KV_CONNECTORS)}")
         if self.store and self.cpu_offload:
             raise VllmError("a deployment uses a Mooncake store or CPU offload, not both")
@@ -823,105 +841,108 @@ class VllmDeployment:
                 )
         if self.store and not self.store.host and self.address is None and any(w.address for w in self.workers):
             raise VllmError(f"workers on other nodes need {self.host}'s address to reach the Mooncake store's master")
-        # RDMA devices are found once a host or address, before anything starts: on another node they take ssh calls
-        rdma_of: dict[tuple[str, str], str | None] = {}
-        on_network: dict[tuple[str, str | None], list[str]] = {}
-        kv_rdma = [self._kv_rdma(worker, rdma_of, on_network) for worker in self.workers]
-        if self.disaggregated and self.kv_transfer == "nixl-push":
-            # The patched image runs on every host with a worker, and on this one for the store's master.
-            hosts = {host.hostname: host for host in (self.host, *map(self.worker_host, self.workers))}
-            base = self.image
-            try:
-                for host in hosts.values():
-                    self.image = push_heartbeat_image(host, base)
-                if self.router_image == ROUTER_IMAGE:
-                    self.router_image = push_router_image(self.host, self.router_image)
-            except PushPatchError as exc:
-                raise VllmError(str(exc)) from exc
-        if self.store:
-            self._start_store(self.store)
-        # Each host's flags are found once: on another node they take ssh calls
-        shared: dict[str, list[str]] = {}
-        for worker, rdma in zip(self.workers, kv_rdma, strict=True):
-            host = self.worker_host(worker)
-            argv = [
-                "vllm", "serve", self.model,
-                "--port", str(worker.port),
-                "--tensor-parallel-size", str(len(worker.gpus)),
-                *benchmark_option_argv(
-                    {key: json.dumps(value) if isinstance(value, dict) else value for key, value in self.args.items()}
-                ),
-            ]  # fmt: skip
-            if host.hostname not in shared:
-                shared[host.hostname] = self._shared_flags(host)
-            ucx_rdma = ",".join(rdma) or None
-            flags = [
-                *gpu_flags(self.vendor, worker.gpus),
-                *shared[host.hostname],
-                *self._node_env(worker, ucx_rdma, host),
-            ]
-            transfer = {"kv_connector": connector, "kv_role": "kv_both"} if self.disaggregated else None
-            if transfer and self.kv_transfer == "nixl":
-                transfer["kv_connector_extra_config"] = {"kv_lease_duration": PULL_KV_LEASE_S}
-            store = self.store if self.store and offloads(worker.role) else None
-            if store:
-                transfer = store.transfer_config(transfer)
-                flags += [flag for key, value in store.worker_env().items() for flag in ("--env", f"{key}={value}")]
-            elif self.cpu_offload and offloads(worker.role):
-                transfer = cpu_offload_config(transfer, self.cpu_offload)
-            if ucx_rdma or (store and store.worker_flags()):
-                flags += RDMA_FLAGS
-            # With a usable device for each GPU, each rank sends its KV cache over its GPU's alone
-            hook = ""
-            if ucx_rdma and worker.nics:
-                flags += ["--env", f"MOSAIC_GPU_NICS={','.join(worker.nics)}"]
-                hook = f"{GPU_NIC_HOOK_INSTALL} && "
+
+    def _prepare_images(self) -> None:
+        """Build the patched images a NIXL push deployment runs. Raises :class:`VllmError` if one cannot be."""
+        if not (self.disaggregated and self.kv_transfer == "nixl-push"):
+            return
+        # The patched image runs on every host with a worker, and on this one for the store's master.
+        hosts = {host.hostname: host for host in (self.host, *map(self.worker_host, self.workers))}
+        base = self.image
+        try:
+            for host in hosts.values():
+                self.image = push_heartbeat_image(host, base)
+            if self.router_image == ROUTER_IMAGE:
+                self.router_image = push_router_image(self.host, self.router_image)
+        except PushPatchError as exc:
+            raise VllmError(str(exc)) from exc
+
+    def _start_worker(
+        self,
+        worker: VllmWorker,
+        rdma: tuple[str, ...],
+        shared: dict[str, list[str]],
+        rdma_of: dict[tuple[str, str], str | None],
+        on_network: dict[tuple[str, str | None], list[str]],
+    ) -> None:
+        """Start one worker's container, without waiting for it to answer."""
+        host = self.worker_host(worker)
+        argv = [
+            "vllm", "serve", self.model,
+            "--port", str(worker.port),
+            "--tensor-parallel-size", str(len(worker.gpus)),
+            *benchmark_option_argv(
+                {key: json.dumps(value) if isinstance(value, dict) else value for key, value in self.args.items()}
+            ),
+        ]  # fmt: skip
+        if transfer := self._kv_transfer_config(worker):
+            argv += ["--kv-transfer-config", json.dumps(transfer)]
+        if host.hostname not in shared:
+            shared[host.hostname] = self._shared_flags(host)
+        ucx_rdma = ",".join(rdma) or None
+        flags = [
+            *gpu_flags(self.vendor, worker.gpus),
+            *shared[host.hostname],
+            *self._node_env(worker, ucx_rdma, host),
+        ]
+        store = self.store if self.store and offloads(worker.role) else None
+        if store:
+            flags += [flag for key, value in store.worker_env().items() for flag in ("--env", f"{key}={value}")]
+        if ucx_rdma or (store and store.worker_flags()):
+            flags += RDMA_FLAGS
+        # With a usable device for each GPU, each rank sends its KV cache over its GPU's alone
+        hook = ""
+        if ucx_rdma and worker.nics:
+            flags += ["--env", f"MOSAIC_GPU_NICS={','.join(worker.nics)}"]
+            hook = f"{GPU_NIC_HOOK_INSTALL} && "
+        if self.disaggregated:
+            flags += ["--env", f"VLLM_NIXL_SIDE_CHANNEL_PORT={worker.side_channel_port}"]
+        name = unique_container_name(self.name if worker.role == "server" else f"{self.name}-{worker.role}")
+        self.worker_containers.append(name)
+        # mosaic-vllm's own entrypoint, made explicit for images without it, such as ROCm's.
+        flags += ["--entrypoint", "/bin/bash"]
+        command = shlex.join(argv)
+        if store:
             # The store's traffic leaves from the worker's address on the store server's network, over one
             # device, its first GPU's: Mooncake opens a client for each GPU, and over several devices transfers fail
-            store_local = worker.store_address or worker.address
-            store_rdma = None
-            if store:
-                store_rdma = next(iter(self._rdma_from(rdma_of, on_network, host, worker.nics, store_local)), None)
-            if transfer:
-                argv += ["--kv-transfer-config", json.dumps(transfer)]
-            if self.disaggregated:
-                flags += ["--env", f"VLLM_NIXL_SIDE_CHANNEL_PORT={worker.side_channel_port}"]
-            name = unique_container_name(self.name if worker.role == "server" else f"{self.name}-{worker.role}")
-            self.worker_containers.append(name)
-            # mosaic-vllm's own entrypoint, made explicit for images without it, such as ROCm's.
-            flags += ["--entrypoint", "/bin/bash"]
-            command = (
-                store.worker_command(
-                    argv,
-                    master=self.address if worker.address else None,
-                    local=store_local,
-                    rdma=store_rdma,
-                )
-                if store
-                else shlex.join(argv)
+            local = worker.store_address or worker.address
+            rdma_device = next(iter(self._rdma_from(rdma_of, on_network, host, worker.nics, local)), None)
+            command = store.worker_command(
+                argv, master=self.address if worker.address else None, local=local, rdma=rdma_device
             )
-            command = hook + command
-            self._run_container(name, flags, self.image, ["-c", command], host)
-        for name, worker in zip(self.worker_containers, self.workers, strict=True):
-            self._wait_until_serving(name, worker.url, worker.gpus)
+        self._run_container(name, flags, self.image, ["-c", hook + command], host)
 
-        if self.disaggregated:
-            check_image_fits(self.host, self.router_image)
-            router = unique_container_name(f"{self.name}-router")
-            command = [
-                "vllm-router", "--vllm-pd-disaggregation",
-                *(arg for w in self.workers if w.role == "prefill" for arg in ("--prefill", w.router_url)),
-                *(arg for w in self.workers if w.role == "decode" for arg in ("--decode", w.router_url)),
-                "--host", "0.0.0.0",
-                "--port", str(port),
-                "--policy", ROUTER_POLICY,
-                "--request-timeout-secs", str(ROUTER_REQUEST_TIMEOUT),
-                "--disable-retries",
-                "--disable-circuit-breaker",
-            ]  # fmt: skip
-            flags = ["--network", "host", "--ulimit", f"nofile={ROUTER_OPEN_FILES}:{ROUTER_OPEN_FILES}"]
-            self._run_container(router, flags, self.router_image, command)
-            self._wait_until_serving(router, self.url)
+    def _kv_transfer_config(self, worker: VllmWorker) -> dict[str, Any] | None:
+        """The worker's ``--kv-transfer-config``: its P/D connector, wrapped by the store's or CPU offload's."""
+        transfer = (
+            {"kv_connector": KV_CONNECTORS[self.kv_transfer], "kv_role": "kv_both"} if self.disaggregated else None
+        )
+        if transfer and self.kv_transfer == "nixl":
+            transfer["kv_connector_extra_config"] = {"kv_lease_duration": PULL_KV_LEASE_S}
+        if self.store and offloads(worker.role):
+            return self.store.transfer_config(transfer)
+        if self.cpu_offload and offloads(worker.role):
+            return cpu_offload_config(transfer, self.cpu_offload)
+        return transfer
+
+    def _start_router(self, port: int) -> None:
+        """Start the router in front of the prefill and decode workers, and wait until it answers."""
+        check_image_fits(self.host, self.router_image)
+        router = unique_container_name(f"{self.name}-router")
+        command = [
+            "vllm-router", "--vllm-pd-disaggregation",
+            *(arg for w in self.workers if w.role == "prefill" for arg in ("--prefill", w.router_url)),
+            *(arg for w in self.workers if w.role == "decode" for arg in ("--decode", w.router_url)),
+            "--host", "0.0.0.0",
+            "--port", str(port),
+            "--policy", ROUTER_POLICY,
+            "--request-timeout-secs", str(ROUTER_REQUEST_TIMEOUT),
+            "--disable-retries",
+            "--disable-circuit-breaker",
+        ]  # fmt: skip
+        flags = ["--network", "host", "--ulimit", f"nofile={ROUTER_OPEN_FILES}:{ROUTER_OPEN_FILES}"]
+        self._run_container(router, flags, self.router_image, command)
+        self._wait_until_serving(router, self.url)
 
     def _kv_rdma(
         self,

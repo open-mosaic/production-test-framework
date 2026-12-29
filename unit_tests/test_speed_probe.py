@@ -9,8 +9,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from production_test_framework.ssh import CommandResult
-from production_test_framework.workload import speed_probe
-from production_test_framework.workload.config_advisor import Speeds
+from production_test_framework.vllm import speed_probe
+from production_test_framework.vllm.config_advisor import Speeds
 
 
 def _response(body=None, lines=()):
@@ -180,7 +180,7 @@ def test_probe_speeds_needs_tokens_to_time(monkeypatch):
 
 def test_speeds_saved_load_as_they_were(tmp_path):
     speeds = Speeds({4: 5000.0}, {4: 0.02}, decode_by_load={4: {1: 0.02, 16: 0.04}})
-    path = tmp_path / "probe" / "echo.json"
+    path = tmp_path / "probe" / "host1.json"
     speed_probe.save_speeds(path, speeds, model="m", sku="g")
     assert speed_probe.load_speeds(path) == (speeds, {"model": "m", "sku": "g"})
 
@@ -218,29 +218,29 @@ class TestLink:
         monkeypatch.setattr(speed_probe.subprocess, "Popen", self.popen)
 
     def test_the_average_of_ib_write_bw_in_bytes_a_second(self):
-        server, client = _host("kilo"), _host("echo", outputs=[IB_WRITE_BW])
+        server, client = _host("host3"), _host("host1", outputs=[IB_WRITE_BW])
         assert speed_probe.link_bytes_per_s(server, "10.0.0.2", client, "10.0.0.1") == pytest.approx(92.3e9 / 8)
         listener = self.popen.call_args.args[0]
-        assert listener[:2] == ["ssh", "kilo"] and "mlx5_3" in listener and "10.0.0.2" not in listener
+        assert listener[:2] == ["ssh", "host3"] and "mlx5_3" in listener and "10.0.0.2" not in listener
         sent = client.run.call_args.args[0]
         assert sent[-1] == "10.0.0.2" and "-R" in sent
 
     @pytest.mark.parametrize(
         ("server", "problem"),
-        [(_host("kilo", tool=False), "no ib_write_bw"), (_host("kilo", device=None), "no RDMA device")],
+        [(_host("host3", tool=False), "no ib_write_bw"), (_host("host3", device=None), "no RDMA device")],
     )
     def test_a_host_without_the_tool_or_a_device_is_refused(self, server, problem):
         with pytest.raises(speed_probe.LinkProbeError, match=problem):
-            speed_probe.link_bytes_per_s(server, "10.0.0.2", _host("echo", outputs=[IB_WRITE_BW]), "10.0.0.1")
+            speed_probe.link_bytes_per_s(server, "10.0.0.2", _host("host1", outputs=[IB_WRITE_BW]), "10.0.0.1")
         self.popen.assert_not_called()
 
     def test_a_failed_test_says_why_after_trying_again(self):
-        client = _host("echo")
+        client = _host("host1")
         with pytest.raises(speed_probe.LinkProbeError, match="3 times: connection refused"):
-            speed_probe.link_bytes_per_s(_host("kilo"), "10.0.0.2", client, "10.0.0.1")
+            speed_probe.link_bytes_per_s(_host("host3"), "10.0.0.2", client, "10.0.0.1")
         assert self.popen.call_count == 3
 
     def test_a_client_too_early_tries_again(self):
-        client = _host("echo", outputs=["", IB_WRITE_BW])
-        assert speed_probe.link_bytes_per_s(_host("kilo"), "10.0.0.2", client, "10.0.0.1") == pytest.approx(92.3e9 / 8)
+        client = _host("host1", outputs=["", IB_WRITE_BW])
+        assert speed_probe.link_bytes_per_s(_host("host3"), "10.0.0.2", client, "10.0.0.1") == pytest.approx(92.3e9 / 8)
         assert self.popen.call_count == 2

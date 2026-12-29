@@ -8,9 +8,8 @@ from dataclasses import replace
 import pytest
 
 from production_test_framework.agentx.server_metrics import WorkerKvStats
-from production_test_framework.vllm.model_fit import GIB, ModelFootprint
-from production_test_framework.workload import config_advisor
-from production_test_framework.workload.config_advisor import (
+from production_test_framework.vllm import config_advisor
+from production_test_framework.vllm.config_advisor import (
     DECODE_KV_FACTOR,
     PUSH_SLOWDOWN,
     Cluster,
@@ -30,6 +29,7 @@ from production_test_framework.workload.config_advisor import (
     rank_layouts,
     rate_requests,
 )
+from production_test_framework.vllm.model_fit import GIB, ModelFootprint
 
 
 def _requests(count=10, every_ms=1000, tokens=1000, output=10):

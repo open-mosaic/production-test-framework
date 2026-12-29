@@ -29,9 +29,9 @@ import requests
 
 from production_test_framework.helper import parallel_map
 from production_test_framework.host import Host
+from production_test_framework.vllm.config_advisor import Speeds
 from production_test_framework.vllm.metrics import NIXL_BYTES_TOTAL, metric_values
 from production_test_framework.vllm.server import rdma_device
-from production_test_framework.workload.config_advisor import Speeds
 
 __all__ = [
     "DECODE_CONTEXT_WORDS",

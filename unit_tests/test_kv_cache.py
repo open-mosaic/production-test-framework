@@ -370,15 +370,18 @@ class TestStoreServer:
     def test_the_masters_capacity_is_read_from_its_metrics(self, text, capacity):
         reply = MagicMock(ok=True, text=text)
         with patch("production_test_framework.vllm.mooncake_store.requests.get", return_value=reply):
-            assert master_capacity("http://reti:9103/metrics") == capacity
+            assert master_capacity("http://storehost:9103/metrics") == capacity
 
     def test_a_client_over_tcp_names_no_device(self):
-        command = MooncakeStore("8GB", host="reti", address="10.1.7.100").client_command()
+        command = MooncakeStore("8GB", host="storehost", address="10.77.7.100").client_command()
         assert "--device_names=" in command and "--protocol=tcp" in command and "--port=50052" in command
 
     def test_the_masters_metrics_are_on_the_store_server(self):
-        assert MooncakeStore(host="me@reti", metrics_port=9103).metrics_url("echo") == "http://reti:9103/metrics"
-        assert MooncakeStore().metrics_url("echo") == "http://echo:9003/metrics"
+        assert (
+            MooncakeStore(host="me@storehost", metrics_port=9103).metrics_url("host1")
+            == "http://storehost:9103/metrics"
+        )
+        assert MooncakeStore().metrics_url("host1") == "http://host1:9003/metrics"
 
 
 class TestRoles:

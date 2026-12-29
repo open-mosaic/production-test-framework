@@ -12,7 +12,7 @@ its output tokens at an inter-token time, which may grow with the requests it ho
 a :class:`Network` adds each KV cache's time to reach decode and keeps the hosts' links within a
 target. :class:`Speeds` come from runs, by :func:`calibrate`, at the tensor parallel sizes they ran
 (:meth:`Speeds.combined` joins them), from a quick test of the cluster
-(:mod:`~production_test_framework.workload.speed_probe`), or are assumed before either with
+(:mod:`~production_test_framework.vllm.speed_probe`), or are assumed before either with
 :func:`assumed_speeds`.
 
 :func:`advise` takes the cluster, the KV cache pool a worker gets at each tensor parallel size
@@ -983,19 +983,9 @@ def calibrate(
     if not (replay.requests and timed and computing and measured_computed and decoded and caches and pools):
         raise ValueError("calibrate needs the run's requests and its prefill and decode workers' timings and caches")
     measured_queue = sum(w.queue_seconds for w in prefill) / timed
-
-    def run(tokens_per_s: float) -> PrefillForecast:
-        return forecast_prefill(
-            replay, workers=len(prefill), tokens_per_s=tokens_per_s, cache_tokens=min(caches), slow_down=slow_down
-        )
-
-    rate = measured_computed / computing
-    forecast = run(rate)
-    from_queue = forecast.queue_mean_s > measured_queue
-    if from_queue:
-        # The queue shortens as the rate grows
-        rate = _log_bisect(rate, rate * 100, lambda r: run(r).queue_mean_s <= measured_queue, 1e-7)
-        forecast = run(rate)
+    rate, forecast, from_queue = _fitted_prefill(
+        replay, len(prefill), min(caches), measured_computed / computing, measured_queue, slow_down
+    )
     inter_token_s = sum(w.inter_token_seconds for w in decode) / decoded
     kv = forecast_decode(
         replay,
@@ -1006,15 +996,13 @@ def calibrate(
         reserved_s=[arrival * slow_down for arrival in replay.arrival_s],
         cache_tokens=min(pools),
     )
-    peaks = [w.usage_max_pct for w in decode if w.usage_max_pct is not None]
-    measured_kv = max(peaks) / 100 if peaks else None
-    full = any(w.preemptions for w in decode) or (measured_kv is not None and measured_kv >= 1)
-    kept_up = forecast.busy <= 1 and measured_kv is not None and not full
+    measured_kv, full = _measured_decode_kv(decode)
+    kv_comparable = forecast.busy <= 1 and measured_kv is not None and not full
     return Calibration(
         speeds=Speeds(
             {prefill_tp: rate},
             {decode_tp: inter_token_s},
-            measured_kv / kv if kept_up and 0 < kv < math.inf else None,
+            measured_kv / kv if kv_comparable and 0 < kv < math.inf else None,
             pushes_counted=frozenset({prefill_tp}),
         ),
         computed_tokens=forecast.computed_tokens,
@@ -1025,3 +1013,32 @@ def calibrate(
         measured_decode_kv_peak=measured_kv,
         from_queue=from_queue,
     )
+
+
+def _fitted_prefill(
+    replay: Replay, workers: int, cache_tokens: float, rate: float, measured_queue_s: float, slow_down: float
+) -> tuple[float, PrefillForecast, bool]:
+    """
+    Prefill's speed and its forecast of *replay*: *rate*, the tokens computed over the time computing them,
+    unless its forecast queues longer than the run's *measured_queue_s*. Then the slowest speed whose forecast
+    does not, and True.
+    """
+
+    def run(tokens_per_s: float) -> PrefillForecast:
+        return forecast_prefill(
+            replay, workers=workers, tokens_per_s=tokens_per_s, cache_tokens=cache_tokens, slow_down=slow_down
+        )
+
+    forecast = run(rate)
+    if forecast.queue_mean_s <= measured_queue_s:
+        return rate, forecast, False
+    # The queue shortens as the rate grows
+    rate = _log_bisect(rate, rate * 100, lambda r: run(r).queue_mean_s <= measured_queue_s, 1e-7)
+    return rate, run(rate), True
+
+
+def _measured_decode_kv(decode: Sequence[WorkerKvStats]) -> tuple[float | None, bool]:
+    """The *decode* workers' KV cache peak, a fraction of a pool, None unread; and whether a cache filled."""
+    peaks = [w.usage_max_pct for w in decode if w.usage_max_pct is not None]
+    measured = max(peaks) / 100 if peaks else None
+    return measured, any(w.preemptions for w in decode) or (measured is not None and measured >= 1)

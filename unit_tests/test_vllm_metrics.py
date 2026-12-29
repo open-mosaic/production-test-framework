@@ -149,19 +149,19 @@ DISAGG = _timeline(
 
 
 class TestSamplerHosts:
-    TARGET, LIMA = MagicMock(hostname="echo"), MagicMock(hostname="lima")
-    HOSTS = {"echo": TARGET, "lima": LIMA}
-    # Prefill on the target, which has no address; decode on lima
+    TARGET, HOST2 = MagicMock(hostname="host1"), MagicMock(hostname="host2")
+    HOSTS = {"host1": TARGET, "host2": HOST2}
+    # Prefill on the target, which has no address; decode on host2
     WORKERS = [
         VllmWorker("prefill", 8100, (0,), hostname="localhost"),
-        VllmWorker("decode", 8200, (0,), hostname="lima", address="10.0.0.2"),
+        VllmWorker("decode", 8200, (0,), hostname="host2", address="10.0.0.2"),
     ]
 
     def _sample(self, server_watts):
         sampler = PowerSampler(server=True, host=self.TARGET, hosts=self.HOSTS)
         with patch("production_test_framework.agentx.power.threading.Thread"):
             sampler.start(self.WORKERS, [])
-        gpus = {self.TARGET: [GpuReading(0, 100.0)], self.LIMA: [GpuReading(0, 50.0)]}
+        gpus = {self.TARGET: [GpuReading(0, 100.0)], self.HOST2: [GpuReading(0, 50.0)]}
         with (
             patch("production_test_framework.agentx.power.gpu_readings", side_effect=lambda host, *_: gpus[host]),
             patch("production_test_framework.agentx.power.server_power_watts", side_effect=server_watts),
@@ -170,19 +170,19 @@ class TestSamplerHosts:
         return sampler.stop()
 
     def test_every_host_the_workers_run_on_is_sampled_and_added_up(self):
-        summary = self._sample({self.TARGET: 500.0, self.LIMA: 300.0}.__getitem__)
-        assert [gpu.label for gpu in summary.timeline[0].gpus] == ["echo GPU 0", "lima GPU 0"]
+        summary = self._sample({self.TARGET: 500.0, self.HOST2: 300.0}.__getitem__)
+        assert [gpu.label for gpu in summary.timeline[0].gpus] == ["host1 GPU 0", "host2 GPU 0"]
         assert (summary.gpu_count, summary.gpu_avg_w, summary.server_avg_w) == (2, 75.0, 800.0)
-        assert summary.gpu_roles == {"echo GPU 0": "prefill", "lima GPU 0": "decode"}
+        assert summary.gpu_roles == {"host1 GPU 0": "prefill", "host2 GPU 0": "decode"}
 
     def test_a_host_missed_in_a_later_sample_still_counts_its_gpus(self):
         sampler = PowerSampler(host=self.TARGET, hosts=self.HOSTS)
         with patch("production_test_framework.agentx.power.threading.Thread"):
             sampler.start(self.WORKERS, [])
-        lima = iter([[GpuReading(0, 50.0), GpuReading(1, 50.0)], []])
+        host2 = iter([[GpuReading(0, 50.0), GpuReading(1, 50.0)], []])
         with patch(
             "production_test_framework.agentx.power.gpu_readings",
-            side_effect=lambda host, *_: [GpuReading(0, 100.0)] if host is self.TARGET else next(lima),
+            side_effect=lambda host, *_: [GpuReading(0, 100.0)] if host is self.TARGET else next(host2),
         ):
             sampler._sample()
             sampler._sample()
@@ -190,13 +190,13 @@ class TestSamplerHosts:
 
     def test_server_power_is_a_total_only_where_every_host_was_read(self):
         def watts(host):
-            if host is self.LIMA:
+            if host is self.HOST2:
                 raise PowerReadingUnavailable("ipmitool dcmi power reading", "no BMC")
             return 500.0
 
         summary = self._sample(watts)
         assert summary.server_avg_w is None
-        assert summary.errors == ["lima: ipmitool dcmi power reading: no BMC"]
+        assert summary.errors == ["host2: ipmitool dcmi power reading: no BMC"]
 
 
 class TestKvCacheFigure:
