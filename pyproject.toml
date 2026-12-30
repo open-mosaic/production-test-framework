@@ -26,6 +26,7 @@ dependencies = [
     "pydantic>=2.10",
     "pyaml-env>=1.2.2",
     "pygnmi>=0.8.15",
+    "mcp>=2.4",
 ]
 
 [project.optional-dependencies]
