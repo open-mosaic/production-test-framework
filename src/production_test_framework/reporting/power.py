@@ -112,7 +112,7 @@ def _disaggregated(roles: dict) -> bool:
 
 
 def _gpu_values(timeline: list[GpuSample], value: Callable[[GpuReading], float | None]) -> Values:
-    return ((s.seconds, [(f"GPU {gpu.index}", value(gpu)) for gpu in s.gpus]) for s in timeline)
+    return ((s.seconds, [(gpu.label, value(gpu)) for gpu in s.gpus]) for s in timeline)
 
 
 def _lines(timeline: list[GpuSample], value: Callable[[GpuReading], float | None]) -> Lines:
@@ -172,10 +172,9 @@ def gpu_activity_figure(power: PowerSummary) -> str:
     """
     tops = {"busy_pct": 100.0, "memory_busy_pct": 100.0, "power_w": power.gpu_limit_w or 0.0}
     if _disaggregated(power.gpu_roles):
-        roles = {f"GPU {gpu}": role for gpu, role in power.gpu_roles.items()}
         return styled_timeline_figure(
             [
-                (title, unit, _by_role(_gpu_values(power.timeline, _gpu_value(name)), roles), tops[name])
+                (title, unit, _by_role(_gpu_values(power.timeline, _gpu_value(name)), power.gpu_roles), tops[name])
                 for title, unit, name in GPU_PANELS
             ],
             _role_legend("GPU"),

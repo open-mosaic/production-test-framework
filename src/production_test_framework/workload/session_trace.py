@@ -9,7 +9,8 @@ the format inference-perf's ``tracelab_trace_replay`` reads: one row per model c
 :func:`fetch` downloads or copies a trace's published file, and :func:`fetch_verified` checks its
 SHA-256 too;
 :func:`is_installed` and :func:`mark_installed` keep a marker beside the rows so it is fetched
-once. :func:`write_sessions` writes the sessions whose every call fits a server's context.
+once. :func:`pick_sessions` picks the sessions whose every call fits a server's context, and
+:func:`write_sessions` writes them.
 """
 
 import gzip
@@ -27,6 +28,7 @@ import requests
 from production_test_framework.workload.harness import HarnessInstallError
 
 __all__ = [
+    "PickedSessions",
     "SessionSummary",
     "TraceInstallError",
     "fetch",
@@ -35,6 +37,7 @@ __all__ = [
     "is_installed",
     "mark_installed",
     "partial_path",
+    "pick_sessions",
     "write_sessions",
 ]
 
@@ -139,13 +142,22 @@ def _call_tokens(row: dict[str, Any]) -> int:
     return int(row.get("input_tokens_total") or 0) + int(row.get("output_tokens") or 0)
 
 
-def write_sessions(trace: Path, destination: Path, max_context: int, sessions: int | None = None) -> SessionSummary:
+@dataclass
+class PickedSessions:
+    """The rows of the sessions :func:`pick_sessions` picked, and how many sessions the trace has and fit."""
+
+    rows: list[list[dict[str, Any]]]
+    trace_sessions: int
+    fitting_sessions: int
+    longest_call: int
+
+
+def pick_sessions(trace: Path, max_context: int, sessions: int | None = None) -> PickedSessions:
     """
-    Write to *destination* (gzipped JSONL) the sessions of *trace* whose every call's input and
-    output fit *max_context* tokens: *sessions* of them spread evenly over the trace, or all when
-    *sessions* is None.
-    Sessions whose calls record no tokens are left out: there is nothing in them to replay.
-    Each session's rows are written together, ordered by ``round_index``.
+    The sessions of *trace* whose every call's input and output fit *max_context* tokens:
+    *sessions* of them spread evenly over the trace, or all when *sessions* is None, each its rows
+    ordered by ``round_index``. Sessions whose calls record no tokens are left out: there is
+    nothing in them to replay.
     """
     if sessions is not None and sessions < 0:
         raise ValueError(f"sessions must be None or at least 0, not {sessions}")
@@ -157,19 +169,35 @@ def write_sessions(trace: Path, destination: Path, max_context: int, sessions: i
         chosen = fitting
     else:
         chosen = fitting[:: max(1, len(fitting) // sessions)][:sessions] if sessions else []
-    wanted = set(chosen)
     rows: dict[str, list[dict[str, Any]]] = {session: [] for session in chosen}
     for session, row in _rows(trace):
-        if session in wanted:
+        if session in rows:
             rows[session].append(row)
-    summary = SessionSummary(destination, trace_sessions=len(longest), fitting_sessions=len(fitting))
+    return PickedSessions(
+        [sorted(rows[session], key=lambda row: int(row.get("round_index") or 0)) for session in chosen],
+        trace_sessions=len(longest),
+        fitting_sessions=len(fitting),
+        longest_call=max((longest[session] for session in chosen), default=0),
+    )
+
+
+def write_sessions(trace: Path, destination: Path, max_context: int, sessions: int | None = None) -> SessionSummary:
+    """
+    Write to *destination* (gzipped JSONL) the sessions :func:`pick_sessions` picks, each session's
+    rows together.
+    """
+    picked = pick_sessions(trace, max_context, sessions)
+    summary = SessionSummary(
+        destination,
+        sessions=len(picked.rows),
+        rounds=sum(map(len, picked.rows)),
+        trace_sessions=picked.trace_sessions,
+        fitting_sessions=picked.fitting_sessions,
+        longest_call=picked.longest_call,
+    )
     destination.parent.mkdir(parents=True, exist_ok=True)
     with gzip.open(destination, "wt", encoding="utf-8") as out:
-        for session in chosen:
-            ordered = sorted(rows[session], key=lambda row: int(row.get("round_index") or 0))
-            for row in ordered:
+        for session in picked.rows:
+            for row in session:
                 out.write(json.dumps(row) + "\n")
-            summary.sessions += 1
-            summary.rounds += len(ordered)
-            summary.longest_call = max(summary.longest_call, longest[session])
     return summary

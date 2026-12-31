@@ -5,15 +5,22 @@
 Helpers for tests that run part of their work in a container.
 """
 
+import hashlib
 import itertools
+import logging
 import os
+import re
 import subprocess
 import time
+from pathlib import Path
 
 from .host import Host
 
 __all__ = [
+    "BUILD_TIMEOUT",
     "CONTAINER_LABEL",
+    "ImageBuildError",
+    "build_image",
     "docker_argv",
     "docker_available",
     "force_remove_container",
@@ -24,6 +31,11 @@ __all__ = [
 ]
 
 CONTAINER_LABEL = "production-test-framework.container"
+
+#: Seconds allowed to build an image, which includes pulling its base and, for some, compiling
+BUILD_TIMEOUT = 3600
+
+_log = logging.getLogger(__name__)
 
 REMOVE_RETRY_INTERVAL = 2.0
 
@@ -120,3 +132,35 @@ def remove_containers_by_label(label: str = CONTAINER_LABEL, *, sudo: bool = Fal
         return []
     _run_docker("rm", "--force", *container_ids, sudo=sudo, timeout=timeout)
     return container_ids
+
+
+class ImageBuildError(RuntimeError):
+    """An image could not be built."""
+
+
+def build_image(host: Host, base: str, repository: str, directory: Path, added: str, args: dict[str, str]) -> str:
+    """
+    *base* built on *host* from *directory*'s Dockerfile, with *args* as build args, unless it is
+    there already: *base* with *added*, in *repository*. Its tag names *base* and *directory*'s
+    files, so editing them builds it again. Raises :class:`ImageBuildError` when the build fails.
+    """
+    files = {path.name: path.read_text() for path in sorted(directory.iterdir()) if path.is_file()}
+    digest = hashlib.sha256(repr((base, sorted(files.items()))).encode()).hexdigest()[:12]
+    image = f"{repository}:{re.sub(r'[^A-Za-z0-9_.-]', '-', base)[:100]}-{digest}"
+    if host.run(docker_argv("image", "inspect", image)).success:
+        return image
+    _log.info("Building %s: %s with %s", image, base, added)
+    context = f"/tmp/{repository}-{digest}-{os.getpid()}"
+    try:
+        for name, text in files.items():
+            if not (written := host.write_file(f"{context}/{name}", text)).success:
+                raise ImageBuildError(f"could not write {context}/{name} on {host}: {written.stderr}")
+        build_args = [arg for key, value in {"BASE": base, **args}.items() for arg in ("--build-arg", f"{key}={value}")]
+        built = host.run(docker_argv("build", *build_args, "-t", image, context), timeout=BUILD_TIMEOUT)
+    finally:
+        host.run(["rm", "-rf", context])
+    if not built.success:
+        # The legacy builder prints a step's output on stdout, BuildKit on stderr.
+        output = "\n".join([*built.stdout.splitlines()[-10:], *built.stderr.splitlines()[-10:]])
+        raise ImageBuildError(f"could not build {base} with {added}:\n{output}")
+    return image

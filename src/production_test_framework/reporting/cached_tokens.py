@@ -17,6 +17,7 @@ from .sessions import percentile
 __all__ = [
     "CachedRequest",
     "cached_requests",
+    "cached_share",
     "cached_ttft_figure",
     "cached_ttft_rows",
     "grouped_ttft_rows",
@@ -81,6 +82,12 @@ def cached_requests(profile_export: Path) -> list[CachedRequest]:
         CachedRequest((sent - start) / 1e9, ttft, prompt, int(cached or 0), session)
         for sent, ttft, prompt, cached, session in found
     ]
+
+
+def cached_share(requests: Sequence[CachedRequest]) -> float | None:
+    """The share of the *requests*' prompt tokens they found cached; None without prompt tokens."""
+    prompt = sum(request.prompt_tokens for request in requests)
+    return sum(request.cached_tokens for request in requests) / prompt if prompt else None
 
 
 def cached_ttft_rows(requests: Sequence[CachedRequest], block: int) -> list[list[str]]:
