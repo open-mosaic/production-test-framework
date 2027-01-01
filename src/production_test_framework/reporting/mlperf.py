@@ -5,11 +5,19 @@
 from typing import Any
 
 from ..agentx.power import PowerSummary
-from ..workload.mlperf_workload import INFERENCE_REF, LOADGEN_VERSION, MLPERF_ROUND, MlperfResult, MlperfWorkload
+from ..workload.mlperf_workload import (
+    INFERENCE_REF,
+    LOADGEN_VERSION,
+    MLPERF_ROUND,
+    MlperfResult,
+    MlperfWorkload,
+    sut_timing,
+)
 from ..workload.workload import WorkloadResult
 from .environment import benchmark_option_rows, display_path
 from .formatting import convert_time, format_cell, format_number
 from .power import report_power
+from .token_efficiency import report_token_efficiency
 
 __all__ = ["report_mlperf_configuration", "report_mlperf_result"]
 
@@ -33,6 +41,59 @@ HEADLINE = (
     ("early stopping met", "early_stopping_met", ""),
     ("LoadGen errors", "num_errors", "errors"),
 )
+
+
+#: What a LoadGen result shows in accuracy mode, where LoadGen times nothing.
+NOT_TIMED = "accuracy run (not timed by LoadGen)"
+
+SUT_TIMING_NOTE = (
+    "LoadGen does not time an accuracy run. Samples and tokens per second and latency are the SUT's "
+    "own (sample_times.json): from LoadGen issuing the first sample to the last answer, and each "
+    "sample's latency from its issue to its answer. Rows marked not timed have no SUT equivalent."
+)
+
+
+GRADING_NOTE = (
+    "Power and energy cover LoadGen's run and the questions asked again after it. Grading LoadGen's answers, "
+    "in between or at the end, is left out."
+)
+
+REGRADED_NOTE = (
+    "The reference's grader reads multiple choice answers as the reference model writes them. This model's are "
+    "graded on their last boxed letter instead, so accuracy below may differ from the MLPerf score."
+)
+
+
+FIRST_PASS_NOTE = (
+    "Questions were asked again while LoadGen's run was still going (retry_when: first_pass). They competed with it "
+    "for the GPUs, so its speed and latency do not compare with those of runs that retry at the end, and power "
+    "and energy include grading the answers as they came in. Accuracy below is from those grades, so it may "
+    "differ from the MLPerf score."
+)
+
+
+def _inference_power(power: PowerSummary, result: MlperfResult) -> PowerSummary:
+    """*power* while the model was answering: LoadGen's run and the questions asked again."""
+    if result.inference_ended is None or result.retries is None:
+        return power.until(result.inference_ended)
+    ended = max(result.inference_ended, result.retries.ended)
+    return power.until(ended).without(result.inference_ended, result.retries.started)
+
+
+def _report_retries(reporter, workload: MlperfWorkload, result: MlperfResult) -> None:
+    """What the reader of the token efficiency table needs to know about the questions asked again."""
+    if result.retries_error:
+        reporter.output(result.retries_error, title="Questions could not be asked again")
+    if result.retries is None:
+        return
+    if result.retries.out_of_time:
+        reporter.note("The run's timeout ended the retries: raise timeout for aborted questions to use all of theirs.")
+    if result.retries.failed:
+        reporter.note(f"Requests that failed while asking questions again: {result.retries.failed}")
+    if result.retries.in_first_pass:
+        reporter.note(FIRST_PASS_NOTE)
+    if result.retries.regraded and not (result.retries.in_first_pass and workload.official):
+        reporter.note(REGRADED_NOTE)
 
 
 def _cell(value: Any, unit: str = "") -> str:
@@ -72,6 +133,21 @@ def report_mlperf_configuration(reporter, workload: MlperfWorkload, extra_rows: 
             ["dataset", display_path(workload.dataset_path)],
             ["generation", ", ".join(f"{key}={value}" for key, value in workload.generation.items())],
             ["user.conf", "; ".join(workload.user_conf_lines) or "none -- mlperf.conf only"],
+            *(
+                [
+                    [
+                        "productivity counts",
+                        f"questions, at least {workload.min_correct_pct:g}% of them answered correctly",
+                    ],
+                    [
+                        "retries",
+                        f"up to {workload.max_retries} a question, its repeats included, "
+                        + ("during LoadGen's run" if workload.retry_when == "first_pass" else "after LoadGen's run"),
+                    ],
+                ]
+                if workload.mode == "accuracy" and benchmark.graded_answers
+                else []
+            ),
             *extra_rows,
         ],
         title="MLPerf harness",
@@ -80,15 +156,26 @@ def report_mlperf_configuration(reporter, workload: MlperfWorkload, extra_rows: 
 
 
 def _report_tables(reporter, workload: MlperfWorkload, result: MlperfResult, check_accuracy: bool) -> None:
+    accuracy = result.mode == "accuracy"
+    missing = NOT_TIMED if accuracy else "-"
+    timed = {**sut_timing(result.sample_times.values()), **result.detail} if accuracy else result.detail
+
+    def headline(name: str, key: str, unit: str) -> list[str]:
+        if timed.get(key) is None:
+            return [name, missing, unit if missing == "-" else ""]
+        return [name, _cell(timed[key], unit), unit]
+
     rows = [
-        ["result", result.validity or "-", ""],
-        ["invalid reason", result.invalid_reason if result.validity == "INVALID" else "-", ""],
+        ["result", result.validity or missing, ""],
+        ["invalid reason", result.invalid_reason if result.validity == "INVALID" else missing, ""],
         ["requests sent", _cell(result.requests), "requests"],
         ["requests failed", _cell(result.errors), "requests"],
         ["output tokens", _cell(result.sut_stats.get("output_tokens")), "tokens"],
-        *[[name, _cell(result.detail.get(key), unit), unit] for name, key, unit in HEADLINE],
+        *[headline(*entry) for entry in HEADLINE],
     ]
     reporter.table(["measure", "value", "unit"], rows, title="Workload result -- MLPerf", left={2})
+    if accuracy and result.sample_times:
+        reporter.note(SUT_TIMING_NOTE)
     loadgen = [[key, _cell(value)] for key, value in sorted(result.detail.items()) if key.startswith("result_")]
     if loadgen:
         reporter.table(["LoadGen key", "value"], loadgen, title="LoadGen results", left={1})
@@ -112,12 +199,21 @@ def report_mlperf_result(
     power: PowerSummary | None,
     check_accuracy: bool,
 ) -> None:
-    """Write *result* into *reporter*: LoadGen's result, the accuracy scores, the power, and LoadGen's summary."""
+    """
+    Write *result* into *reporter*: LoadGen's result, the accuracy scores, the power, the token
+    efficiency of graded answers, and LoadGen's summary.
+    """
     match result.result:
         case MlperfResult() as mlperf:
             reporter.note(f"MLPerf artifacts: {display_path(mlperf.run_dir)}")
             _report_tables(reporter, workload, mlperf, check_accuracy)
+            if power:
+                power = _inference_power(power, mlperf)
             report_power(reporter, power)
+            if power and mlperf.mode == "accuracy" and not (mlperf.retries and mlperf.retries.in_first_pass):
+                reporter.note(GRADING_NOTE)
+            _report_retries(reporter, workload, mlperf)
+            report_token_efficiency(reporter, mlperf.answers, power, workload.min_correct_pct, workload.max_retries)
             reporter.output(mlperf.summary, title="LoadGen summary (mlperf_log_summary.txt)")
         case str() as text:
             reporter.output(text, title=f"Workload output -- MLPerf ({result.status.value})")

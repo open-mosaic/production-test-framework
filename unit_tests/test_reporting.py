@@ -95,6 +95,10 @@ class TestTimelineLegendFilter:
         assert busy.count("class='cg'") == 10 and ">50</text>" in busy
         assert "class='cg'" not in power
 
+    def test_a_chart_on_its_own_is_as_wide_as_one_in_a_row(self):
+        css = resources.files("production_test_framework.reporting").joinpath("report.css").read_text()
+        assert ".charts { display:grid; grid-template-columns:repeat(auto-fill," in css
+
     def test_the_stylesheet_hides_each_filterable_class(self):
         css = resources.files("production_test_framework.reporting").joinpath("report.css").read_text()
         for css_class in FILTERABLE_LINES:
@@ -536,6 +540,20 @@ class TestStatusClasses:
 
     def test_a_table_names_its_own_statuses(self, report):
         assert "warn" in self.cell_class(report, "wobbly", status_classes={"wobbly": "warn"})
+
+
+class TestCellTips:
+    """A table's hover text becomes each cell's title in the HTML report."""
+
+    def test_a_cell_with_a_tip_has_a_title(self, report):
+        report.table(["name", "value"], [["a", "3"]], tips=[["", "6 ÷ 2 'pairs' <b>"]])
+        html = rendered(report)
+        assert "<td class='num tip' title='6 ÷ 2 &#x27;pairs&#x27; &lt;b&gt;'>3</td>" in html
+        assert "<td>a</td>" in html
+
+    def test_without_tips_cells_have_no_title(self, report):
+        report.table(["name", "value"], [["a", "3"]])
+        assert "title=" not in rendered(report).split("<table>")[1]
 
 
 class TestNoFileMode:

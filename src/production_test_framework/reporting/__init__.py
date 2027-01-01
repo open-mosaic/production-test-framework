@@ -60,7 +60,13 @@ from .formatting import (
 )
 from .kv_cache import kv_cache_usage_rows, kv_transfer_rows, report_kv_cache
 from .mlperf import report_mlperf_configuration, report_mlperf_result
-from .power import gpu_activity_figure, kv_cache_figure, power_summary_rows, report_power
+from .power import (
+    gpu_activity_figure,
+    kv_cache_figure,
+    power_over_time_figure,
+    power_summary_rows,
+    report_power,
+)
 from .report import DEFAULT_TITLE, Reporter
 from .report_plugin import ReportPlugin
 from .workload import report_workload_result, traffic_shape, workload_label
@@ -92,6 +98,7 @@ __all__ = [
     "kv_cache_usage_rows",
     "kv_transfer_rows",
     "load_logo",
+    "power_over_time_figure",
     "power_summary_rows",
     "profile_host",
     "profile_rows",

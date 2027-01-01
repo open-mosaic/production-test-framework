@@ -12,6 +12,15 @@ as the benchmark's prompt in messages, for the server to apply the served model'
 Runs in the MLPerf harness venv (mlcommons-loadgen, aiohttp, pandas), not the test's own.
 Offline sends every sample at once, at most --max-concurrency in flight; Server and SingleStream
 stream each response and report its first token to LoadGen, for TTFT and TPOT.
+
+Each sample's times, in seconds from the SUT's start, go to sample_times.json: when LoadGen
+issued it, when it was sent, its first token (streamed scenarios only) and when it finished.
+
+An accuracy dataset can ask a question several times. Where it has the prompts' text, the question of
+each sample, as a number the repeats share, goes to sample_questions.json.
+
+With --answers-log, each sample's token ids go to that file as it finishes, one JSON object a line, for
+mlperf_retry_openai.py to grade while the run goes on.
 """
 
 import argparse
@@ -20,7 +29,10 @@ import asyncio
 import json
 import re
 import threading
+import time
+from collections.abc import Iterable
 from pathlib import Path
+from typing import IO
 
 import aiohttp
 import mlperf_loadgen as lg
@@ -66,8 +78,14 @@ CHAT_MESSAGES = {
     "gpt-oss-120b": gpt_oss_120b_messages,
 }
 
+#: The letter of a multiple choice option, such as "(A) ", which a repeat may give to another option.
+OPTION_LETTER = re.compile(r"^\s*\(?[A-Z][).:]\s*")
+
 #: Kept in sut_stats.json, for the test to report why requests failed.
 MAX_RECORDED_ERRORS = 10
+
+#: The fields of each row of sample_times.json.
+SAMPLE_TIME_COLUMNS = ["index", "issued", "sent", "first_token", "finished", "tokens", "failed"]
 
 
 def parse_args() -> argparse.Namespace:
@@ -85,7 +103,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--user-conf", required=True)
     parser.add_argument("--output-log-dir", required=True)
     parser.add_argument("--max-concurrency", type=int, default=256, help="requests in flight at most")
-    parser.add_argument("--request-timeout", type=float, default=3600.0, help="seconds per request")
+    parser.add_argument(
+        "--request-timeout", type=float, default=3600.0, help="seconds per request, queueing in the server included"
+    )
+    parser.add_argument("--answers-log", help="write each answer here as it finishes, one JSON object a line")
     return parser.parse_args()
 
 
@@ -113,12 +134,16 @@ class OpenAiSut:
         self.timeout = aiohttp.ClientTimeout(total=args.request_timeout)
         self.max_concurrency = args.max_concurrency
         self.stats = {"requests": 0, "errors": 0, "output_tokens": 0, "error_messages": []}
+        self.sample_times: list[list] = []
+        self.answers_log: IO[str] | None = None
+        self.started = time.monotonic()
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self.loop.run_forever, name="sut-loop", daemon=True)
         self.session: aiohttp.ClientSession | None = None
         self.slots: asyncio.Semaphore | None = None
 
     def start(self) -> None:
+        self.started = time.monotonic()
         self.thread.start()
         asyncio.run_coroutine_threadsafe(self._open(), self.loop).result()
 
@@ -135,8 +160,9 @@ class OpenAiSut:
         self.thread.join()
 
     def issue_queries(self, samples) -> None:
+        issued = self._now()
         for sample in samples:
-            asyncio.run_coroutine_threadsafe(self._query(sample.id, sample.index), self.loop)
+            asyncio.run_coroutine_threadsafe(self._query(sample.id, sample.index, issued), self.loop)
 
     def flush_queries(self) -> None:
         pass
@@ -148,11 +174,17 @@ class OpenAiSut:
             prompt = {"prompt": self.prompts[index], "logprobs": 0, "return_tokens_as_token_ids": True}
         return {"model": self.model, **prompt, **self.generation, "stream": self.stream, "return_token_ids": True}
 
-    async def _query(self, sample_id: int, index: int) -> None:
+    def _now(self) -> float:
+        return round(time.monotonic() - self.started, 3)
+
+    async def _query(self, sample_id: int, index: int, issued: float) -> None:
         tokens: list[int] = []
         first_reported = False
+        first_token = None
+        failed = False
         async with self.slots:
             self.stats["requests"] += 1
+            sent = self._now()
             try:
                 async with self.session.post(self.url, json=self._payload(index)) as response:
                     if response.status != 200:
@@ -167,17 +199,23 @@ class OpenAiSut:
                             choices = json.loads(text[5:]).get("choices") or []
                             tokens += output_token_ids(choices[0]) if choices else []
                             if tokens and not first_reported:
+                                first_token = self._now()
                                 respond(lg.FirstTokenComplete, sample_id, tokens[:1])
                                 first_reported = True
                 if not tokens:
                     raise RuntimeError("the server returned no token ids")
             except Exception as exc:  # noqa: BLE001 -- every failure is counted, and LoadGen still needs an answer
+                failed = True
                 self.stats["errors"] += 1
                 if len(self.stats["error_messages"]) < MAX_RECORDED_ERRORS:
                     self.stats["error_messages"].append(f"sample {index}: {type(exc).__name__}: {exc}")
         if self.stream and not first_reported:
             respond(lg.FirstTokenComplete, sample_id, tokens[:1])
         self.stats["output_tokens"] += len(tokens)
+        self.sample_times.append([index, issued, sent, first_token, self._now(), len(tokens), failed])
+        if self.answers_log is not None:
+            self.answers_log.write(json.dumps({"sample": index, "tokens": tokens}) + "\n")
+            self.answers_log.flush()
         respond(lg.QuerySamplesComplete, sample_id, tokens, n_tokens=len(tokens))
 
 
@@ -196,6 +234,29 @@ def read_dataset(path: str) -> pd.DataFrame:
     if path.endswith(".parquet"):
         return pd.read_parquet(path)
     return pd.read_pickle(path)
+
+
+def question_text(prompt: str) -> str:
+    """*prompt* as every repeat of its question has it: its lines sorted, without option letters."""
+    return "\n".join(sorted(OPTION_LETTER.sub("", line).strip() for line in prompt.splitlines()))
+
+
+def question_ids(datasets: Iterable[str], prompts: Iterable[str]) -> list[int]:
+    """Each sample's question, numbered as first met; samples of one dataset asking the same share it."""
+    numbers: dict[tuple[str, str], int] = {}
+    return [
+        numbers.setdefault((dataset, question_text(prompt)), len(numbers))
+        for dataset, prompt in zip(datasets, prompts, strict=True)
+    ]
+
+
+def write_questions(args: argparse.Namespace, path: Path) -> None:
+    """Write :func:`question_ids` of an accuracy run's dataset to *path*, where it has the prompts' text."""
+    if args.mode != "accuracy":
+        return
+    dataset = read_dataset(args.dataset_path)
+    if {"dataset", "text_input"} <= set(dataset.columns):
+        path.write_text(json.dumps(question_ids(dataset["dataset"], dataset["text_input"])) + "\n", encoding="utf-8")
 
 
 def read_prompts(args: argparse.Namespace) -> list:
@@ -218,6 +279,7 @@ def main() -> None:
 
     output = Path(args.output_log_dir)
     output.mkdir(parents=True, exist_ok=True)
+    write_questions(args, output / "sample_questions.json")
     log_settings = lg.LogSettings()
     log_settings.log_output.outdir = str(output)
     log_settings.log_output.copy_summary_to_stdout = True
@@ -225,6 +287,8 @@ def main() -> None:
 
     sut = OpenAiSut(args, prompts)
     sut.stats["samples"] = total
+    if args.answers_log:
+        sut.answers_log = open(args.answers_log, "w", encoding="utf-8")  # noqa: SIM115 -- open for the whole run
     sut.start()
     qsl = lg.ConstructQSL(total, total, lambda _: None, lambda _: None)
     lg_sut = lg.ConstructSUT(sut.issue_queries, sut.flush_queries)
@@ -235,6 +299,8 @@ def main() -> None:
         lg.DestroySUT(lg_sut)
         lg.DestroyQSL(qsl)
         (output / "sut_stats.json").write_text(json.dumps(sut.stats, indent=2) + "\n", encoding="utf-8")
+        times = {"columns": SAMPLE_TIME_COLUMNS, "rows": sut.sample_times}
+        (output / "sample_times.json").write_text(json.dumps(times) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

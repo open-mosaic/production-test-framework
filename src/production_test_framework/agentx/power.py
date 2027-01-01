@@ -15,7 +15,7 @@ import threading
 import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from urllib.parse import urlsplit
 
 from ..gpus import AMD, NVIDIA, AmdSmiError, GpuVendor, amd_smi_json, smi_number
@@ -90,11 +90,12 @@ class GpuReading:
 
 @dataclass(frozen=True)
 class GpuSample:
-    """Every GPU's reading, and every vLLM worker's, at *seconds* after the sampler started."""
+    """Every GPU's and vLLM worker's reading, and the wall power, at *seconds* after the sampler started."""
 
     seconds: float
     gpus: tuple[GpuReading, ...]
     workers: tuple[WorkerReading, ...] = ()
+    server_w: float | None = None
 
 
 def gpu_power_watts(
@@ -230,7 +231,8 @@ class PowerSummary:
     holds every sample. *gpu_roles* and *worker_roles* give each GPU index and worker endpoint's vLLM
     role (``server``, ``prefill`` or ``decode``) where the sampler was given the workers,
     *worker_gpus* each such endpoint's number of GPUs, and *role_worker_gpus* each role's GPUs per
-    worker, the same for each of its workers, whether or not their endpoints were read.
+    worker, the same for each of its workers, whether or not their endpoints were read. *started* is
+    when sampling started, on :func:`time.monotonic`'s clock.
     """
 
     samples: int = 0
@@ -250,6 +252,51 @@ class PowerSummary:
     worker_roles: dict[str, str] = field(default_factory=dict)
     worker_gpus: dict[str, int] = field(default_factory=dict)
     role_worker_gpus: dict[str, int] = field(default_factory=dict)
+    started: float | None = None
+
+    def until(self, ended: float | None) -> PowerSummary:
+        """This summary of only the samples taken by *ended*, on *started*'s clock; all of them without either."""
+        if self.started is None or ended is None:
+            return self
+        timeline = [sample for sample in self.timeline if self.started + sample.seconds <= ended]
+        return self if len(timeline) == len(self.timeline) else self._of(timeline)
+
+    def without(self, start: float, end: float) -> PowerSummary:
+        """This summary with the samples between *start* and *end* cut out, on *started*'s clock, and the gap closed."""
+        if self.started is None or end <= start:
+            return self
+        cut_start, gap = start - self.started, end - start
+        timeline = [
+            sample if sample.seconds <= cut_start else replace(sample, seconds=sample.seconds - gap)
+            for sample in self.timeline
+            if not cut_start < sample.seconds < cut_start + gap
+        ]
+        return self._of(timeline)
+
+    def _of(self, timeline: list[GpuSample]) -> PowerSummary:
+        """This summary over *timeline* alone."""
+        wall = [sample.server_w for sample in timeline if sample.server_w is not None]
+        return replace(
+            self,
+            samples=len(timeline),
+            timeline=timeline,
+            server_avg_w=_mean(wall),
+            server_max_w=max(wall, default=None),
+            **_gpu_averages(timeline),
+        )
+
+
+def _gpu_averages(timeline: Sequence[GpuSample]) -> dict[str, float | None]:
+    """The per-GPU figures of a :class:`PowerSummary` over *timeline*."""
+    power = [m for sample in timeline if (m := _mean(gpu.power_w for gpu in sample.gpus)) is not None]
+    busy = [m for sample in timeline if (m := _mean(gpu.busy_pct for gpu in sample.gpus)) is not None]
+    return {
+        "gpu_avg_w": _mean(power),
+        "gpu_max_w": max(power, default=None),
+        "gpu_busy_avg_pct": _mean(busy),
+        "gpu_busy_max_pct": max(busy, default=None),
+        "gpu_memory_busy_avg_pct": _mean(gpu.memory_busy_pct for sample in timeline for gpu in sample.gpus),
+    }
 
 
 class PowerSampler:
@@ -327,8 +374,8 @@ class PowerSampler:
         if readings:
             self._gpu_count = len(readings)
             self._limits = [reading.limit_w for reading in readings if reading.limit_w is not None]
-        if readings or worker_readings:
-            self._timeline.append(GpuSample(seconds, tuple(readings), tuple(worker_readings)))
+        if readings or worker_readings or watts is not None:
+            self._timeline.append(GpuSample(seconds, tuple(readings), tuple(worker_readings), watts))
         if watts is not None:
             self._wall.append(watts)
 
@@ -366,17 +413,11 @@ class PowerSampler:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=60)
-        power = [m for sample in self._timeline if (m := _mean(gpu.power_w for gpu in sample.gpus)) is not None]
-        busy = [m for sample in self._timeline if (m := _mean(gpu.busy_pct for gpu in sample.gpus)) is not None]
         return PowerSummary(
             samples=self._samples,
             gpu_count=self._gpu_count,
             gpu_limit_w=statistics.mean(self._limits) if self._limits else None,
-            gpu_avg_w=statistics.mean(power) if power else None,
-            gpu_max_w=max(power) if power else None,
-            gpu_busy_avg_pct=statistics.mean(busy) if busy else None,
-            gpu_busy_max_pct=max(busy) if busy else None,
-            gpu_memory_busy_avg_pct=_mean(gpu.memory_busy_pct for sample in self._timeline for gpu in sample.gpus),
+            **_gpu_averages(self._timeline),
             server_avg_w=statistics.mean(self._wall) if self._wall else None,
             server_max_w=max(self._wall) if self._wall else None,
             server_unavailable=self._server_unavailable,
@@ -386,4 +427,5 @@ class PowerSampler:
             worker_roles=dict(self._worker_roles),
             worker_gpus=dict(self._worker_gpus),
             role_worker_gpus=dict(self._role_worker_gpus),
+            started=self._started,
         )

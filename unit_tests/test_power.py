@@ -278,4 +278,10 @@ class TestGpuActivityReport:
         report_power(
             reporter, _summary((0.0, [GpuReading(0, 1.0, busy_pct=1.0)]), (5.0, [GpuReading(0, 2.0, busy_pct=2.0)]))
         )
-        assert reporter.calls == [("table", "Measured power"), ("figure", "GPU activity"), ("note", "Busy")]
+        assert reporter.calls == [
+            ("table", "Measured power"),
+            ("figure", "Power over time"),
+            ("note", "Powe"),
+            ("figure", "GPU activity"),
+            ("note", "Busy"),
+        ]
